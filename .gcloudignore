@@ -1,0 +1,21 @@
+# Exclude local credentials, transient data and reports before the source upload.
+.git/
+**/node_modules/
+**/dist/
+.env*
+.gcp/
+**/.env*
+**/.gcp/
+new.json
+**/new.json
+*service-account*
+*credentials*
+*.key.json
+**/*service-account*
+**/*credentials*
+**/*.key.json
+*.pem
+*.key
+docs/
+evals/
+modle*result.md

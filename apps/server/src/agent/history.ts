@@ -1,0 +1,39 @@
+import { randomUUID } from "node:crypto";
+import { pool } from "../db/connection.js";
+import type { ToolTraceEntry } from "./mcpTools.js";
+
+export type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  tool_calls: ToolTraceEntry[] | null;
+  created_at: Date;
+};
+
+export async function getChatHistory(userId: string, session: string, limit?: number) {
+  const { rows } = await pool.query<ChatMessage>(
+    `SELECT id, role, content, tool_calls, created_at FROM chat_messages
+     WHERE user_id = $1 AND session_id = $2 ORDER BY created_at DESC, id DESC LIMIT $3`,
+    [userId, session, limit ?? null],
+  );
+  return rows.reverse();
+}
+
+export async function clearChatHistory(userId: string, session: string) {
+  const result = await pool.query(
+    "DELETE FROM chat_messages WHERE user_id = $1 AND session_id = $2", [userId, session],
+  );
+  return result.rowCount;
+}
+
+export async function saveTurn(
+  userId: string, session: string, message: string, reply: string, calls: ToolTraceEntry[],
+) {
+  // Insert the pair atomically, with distinct timestamps for deterministic chronological reads.
+  await pool.query(
+    `INSERT INTO chat_messages (id, user_id, session_id, role, content, tool_calls, created_at) VALUES
+       ($1,$2,$3,'user',$4,NULL,statement_timestamp()),
+       ($5,$2,$3,'assistant',$6,$7,statement_timestamp() + INTERVAL '1 microsecond')`,
+    [randomUUID(), userId, session, message, randomUUID(), reply, JSON.stringify(calls)],
+  );
+}

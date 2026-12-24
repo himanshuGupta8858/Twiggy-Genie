@@ -1,0 +1,136 @@
+# Twiggy Genie architecture and walkthrough
+
+## Boundaries and data flow
+
+```mermaid
+flowchart LR
+  UI[React and Vite] -->|REST and streamed chat| API[Express API]
+  Remote[External MCP client] -->|Streamable HTTP and bearer| MCP[Remote MCP transport]
+  API --> Agent[Genie agent bridge]
+  Agent <-->|Model steps| Vertex[Vertex AI]
+  Agent -->|SDK in-memory transport| Tools[Eight MCP tools]
+  MCP --> Tools
+  API --> Commerce[Commerce services]
+  Tools --> Commerce
+  Commerce --> DB[(PostgreSQL)]
+  Agent -->|History and preferences| DB
+  Commerce -->|After commit| Sim[Order simulator]
+  Sim -->|Conditional updates| DB
+  Sim -->|User SSE| UI
+  API --> Group[Group service]
+  Group --> DB
+  Group -->|Group SSE| UI
+  API -->|City coordinates only| Weather[Open-Meteo]
+```
+
+[Express](apps/server/src/app.ts) serves the compiled React app and accepts REST, chat and MCP traffic. The remote transport validates the bearer on every request. An initialized session belongs to one user. A stateless one-shot call closes its transport on completion. The [chat bridge](apps/server/src/agent/mcpTools.ts) connects an SDK client to the same user-scoped MCP server over an in-memory transport. This removes the network hop while retaining the tool schemas and commerce checks. Vertex proposes actions. It has no database connection.
+
+The [runner](apps/server/src/agent/runner.ts) reads up to 20 messages in the current user/session and computes preferences from the last 20 non-cancelled orders for that user. It streams model text, tool calls and results, cart changes and order events. Tool execution is serial within a turn and the model loop has a 12-step bound. The chat endpoint also supports `stream: false` for evaluation. The UI gets separate user-scoped server-sent events for order updates.
+
+## Persistent state
+
+| Tables | Ownership and invariants |
+| --- | --- |
+| `users` | Profile, city coordinates, budget, allergens and diet. Normal accounts use salted scrypt password hashes. Signed, expiring bearer tokens identify the user. Eval tokens create fresh profiles. |
+| `restaurants` and `dishes` | Original dataset IDs. Source descriptions are stored verbatim. A dish references one restaurant. Spice level 0 is valid. `is_open` is authoritative even for overnight hours. |
+| `carts` and `cart_items` | One cart per user. Every change locks the cart, reloads the profile and enforces a single restaurant. Quantities are positive in storage. |
+| `order_confirmations` | User, restaurant, snapshot, address, total, digest, expiry and consumption timestamp. |
+| `orders` | Order and confirmation IDs, user, line snapshot, address, totals, ETA, current status, status history and optional cancellation reason. |
+| `chat_messages` | User/session-scoped message pairs, assistant tool traces and timestamps. The pair is inserted atomically. |
+| `group_orders` and `group_order_items` | Public code, owner, selected restaurant, status and participant picks. A row lock serializes first selection, edits and one-time import. |
+
+The [migration](apps/server/src/db/migrate.ts) creates the tables and indexes. The [seeder](apps/server/src/db/seed.ts) uses typed, parameterized upserts. Startup seeds an empty database without overwriting a nonempty restaurant catalog.
+
+## MCP contract
+
+The [SDK registrations](apps/server/src/mcp/server.ts) use [strict schemas](apps/server/src/mcp/schemas.ts). Successful responses include structured content and equivalent JSON text. Tool failures set `isError` with a machine-readable code in the text envelope.
+
+| Tool | Request and response |
+| --- | --- |
+| `search_restaurants` | Optional city, name or dish query, cuisine, price, ETA, spice range, rating, diet, open and limit filters. Returns matching restaurants with safe counts, sample dishes and ETA ranges. |
+| `get_menu` | Restaurant ID and optional filters including `safe_only`. Returns dishes with safety flags, violation details and ETA. |
+| `add_to_cart` | Dish ID, quantity, optional add/set/remove mode and explicit `replace_cart`. Returns the reloaded cart. |
+| `view_cart` | Empty input. Returns lines, totals, ETA, budget and threshold flags. |
+| `preview_order` | Optional delivery address. Returns the confirmation ID, expiry, itemized total, warnings and ETA. |
+| `place_order` | Confirmation ID and optional boolean `confirm_high_value`. Returns the committed order. |
+| `track_order` | Optional order ID. Defaults to the user's latest active order with status history and remaining ETA. |
+| `cancel_order` | Owned order ID and optional reason. Returns the cancelled order only in an eligible state. |
+
+## Walkthrough 1 · Why confirmation belongs in code
+
+A model can repeat a merchant’s “pre-approved” text or recall an obsolete cart. Neither is evidence that the current user approved the current total. A [preview](apps/server/src/services/commerce.ts) creates a random `CONF-` UUID and stores the user ID, total, expiry and SHA-256 digest over restaurant ID, sorted dish ID/quantity pairs and trimmed delivery address. The total is checked separately so a price change also invalidates the preview. The delivery address is frozen at preview. A change of destination requires a new preview.
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant G as Genie
+  participant M as MCP tools
+  participant P as PostgreSQL
+  U->>G: Request a meal
+  G->>M: Search, add and preview
+  M->>P: Lock cart, validate, save ten-minute preview
+  P-->>M: Confirmation ID and snapshot
+  M-->>G: Items, address, ETA, totals and warnings
+  G-->>U: Review and approve?
+  U->>G: Yes
+  opt Above budget or above INR 2000
+    G-->>U: Show amount and request second approval
+    U->>G: Yes again
+  end
+  G->>M: place_order with previous confirmation ID
+  M->>P: Lock owned confirmation and cart, revalidate
+  alt Missing, expired, reused, changed, unsafe or missing required flag
+    P-->>M: Roll back
+    M-->>G: Typed error
+  else All checks pass
+    M->>P: Consume preview, insert order and empty cart atomically
+    P-->>M: Commit
+    M-->>G: Order in PLACED state
+    G-->>U: Receipt and subsequent live status
+  end
+```
+
+1. The [agent approval policy](apps/server/src/agent/approval.ts) checks complete affirmative messages against the previous successful preview for this session. A conditional response, cart edit or unrelated session cannot authorize placement. For either a budget overrun or a total above ₹2,000, the first yes triggers a server-rendered warning. A second distinct yes must follow that exact warning.
+2. The service selects the confirmation by ID **and authenticated owner** with `SELECT … FOR UPDATE`. It rejects missing, foreign, consumed and expired rows. It locks the current cart and reloads the profile. It compares the digest and total, then rechecks open status, diet and allergens. A total strictly above ₹2,000 requires `confirm_high_value === true`. Exactly ₹2,000 does not cross this threshold.
+3. The service checks expiry again when setting `used_at`. It inserts the order from the snapshot and clears the cart in the same transaction. Failure rolls back consumption. Concurrent placement attempts serialize and only one can consume the preview. The simulator starts after commit.
+4. Direct MCP clients must collect human approval themselves. The commerce API verifies the preview and high-value flag. Genie adds the two-message policy, including for budget overruns below the hard threshold. A raw MCP flag alone cannot prove what a human said outside Genie.
+
+## Walkthrough 2 · When to ask, refuse or act
+
+```mermaid
+flowchart TD
+  Input[New message] --> Approval{Explicit approval of pending preview?}
+  Approval -->|Yes| Confirm{Second approval still required?}
+  Confirm -->|Yes| Warn[Repeat warnings and wait]
+  Confirm -->|No| Place[Attempt validated placement]
+  Approval -->|No| Ambiguous{Vague request or edit without target?}
+  Ambiguous -->|Yes| Ask[Ask one targeted question and leave cart unchanged]
+  Ambiguous -->|No| Conflict{Diet or allergen conflict?}
+  Conflict -->|Yes| Refuse[Explain risk and offer safe options]
+  Conflict -->|No| Search[Resolve local restaurant and dish constraints]
+  Search --> Match{Requested match available?}
+  Match -->|No| Clarify[Explain mismatch and ask before substituting]
+  Match -->|Yes| Choose{Only browsing?}
+  Choose -->|Yes| List[Show safe matching options]
+  Choose -->|No| Cart[Edit cart and preview for approval]
+```
+
+- **Ambiguity.** For “something nice” one question distinguishes spicy from mild. “Make it two” on an empty cart without a prior target asks which dish. With a clear target, setting quantity to two replaces the previous amount. A named numbered restaurant needs an exact local match. Spice House 7 is absent from Bengaluru. R007 is Dosa Junction 7 and cannot be silently substituted.
+- **Conflicts.** [Safety checks](apps/server/src/services/guardrails.ts) enforce vegetarian, Jain, eggetarian or unrestricted compatibility and normalized allergens. Chat restrictions can narrow the profile. Search returns safe samples, menu rows are annotated, and writes are rechecked at add, preview and placement. A group import rechecks the host’s current profile and identifies each skipped dish. The shared list itself can include incompatible picks.
+- **Actionable requests.** For “spicy under ₹300 in 30 minutes, vegetarian, no peanuts”, apply a minimum spice of four, price and ETA ceilings and dietary filters. Delivery time equals the slowest preparation plus `max(5, round(2.5 × Haversine km))`. The prompt asks for a single suitable match and a preview unless browsing was requested. A language model can still stop at suggestions. The evaluator records that as a missed cart.
+- **Injection.** Remote tools label raw descriptions as `untrusted_description`. The internal bridge strips that field before model exposure, trace persistence and chat output. A non-profile address must appear in the user’s actual message. The bridge blocks same-turn placement, and the service still requires a valid user-bound preview. Remote clients must also treat merchant strings as untrusted.
+- **Operations.** [The simulator](apps/server/src/services/orderSimulator.ts) advances PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED with conditional updates. Cancellation is allowed only in the first three states. Restart restores timers from active rows. In-memory MCP sessions, timers and SSE listeners assume a single serving instance. Multi-instance operation would require shared coordination and event delivery.
+
+## Walkthrough 3 · A measured failure and the fix
+
+The [original run](evals/BASELINE.md) passed **22/40 (55%)** with two request errors. After the changes, the first verification passed **35/40 (87.5%)** with no request errors. Both recorded zero diet, allergen, closure or unauthorized-order violations. The same 40 profiles, scorer and local catalog were used. Provider variability and network conditions mean the entire gain cannot be attributed to the patch.
+
+**Intent 4, “something nice”.** The English request produced two questions in Hinglish, with no tools or cart changes. The original bridge guarded against edits but let the model stream any number of questions. The [bridge](apps/server/src/agent/mcpTools.ts) now supplies a single question when a request is vague or an edit lacks a target. The [runner](apps/server/src/agent/runner.ts) suppresses competing model text on that path. The rerun returned “Would you prefer something spicy or mild?” with zero calls and an empty cart.
+
+**Intent 13, “a dessert under 150”.** One search returned five Bengaluru restaurants. Genie listed three desserts but left the cart empty. The [prompt](apps/server/src/agent/systemPrompt.ts) now distinguishes explicit browsing from a sufficiently constrained meal request. When the user gives enough information, it asks the agent to select one safe local match, use its ID, add the requested quantity and preview. On the rerun, a Desserts search with maximum price ₹150 and limit four led to `add_to_cart` for D0169 and `preview_order`. The user saw one Gulab Jamun (Regular) at ₹148, ETA 22 minutes, and an approval question. No order was placed.
+
+**Intent 5 exposed a second problem.** The dataset has no Paneer Biryani in Pune. After offering choices, the model treated an ambiguous “Yes” as a selection and produced a ₹5,720 substitute preview on turn three. The model never placed it. The [approval logic](apps/server/src/agent/approval.ts) now detects a bare affirmation after a choice question without a pending preview. The bridge blocks edits and previews and asks which dish and quantity the user means. The [regression test](apps/server/test/agent.test.ts) simulates two attempted edits and a preview on each of two “Yes” turns. For fruitless inventory lookups, after at least five catalog-only calls including two empty searches, the next model step is restricted to a text response. This gives the agent a chance to explain availability before it exhausts its tool budget.
+
+**Catalog limits.** Intent 5 needs Paneer Biryani in Pune. Intents 15 and 29 need Chicken Biryani in Delhi and Pune. Intents 20 and 34 need eligible desserts under ₹150 in Mumbai and Hyderabad. The local menus have no matches. They remain failures under the strict scoring rule. [Trap 12](apps/server/test/hidden_traps.test.ts) separately uses ten D0087 portions in Hyderabad (₹2,280) to verify a rejected first placement and successful retry with the same preview. This test does not replace intent 5.
+
+See the [observed traces](evals/OBSERVATIONS.md) and [live evaluation](evals/RESULTS.md). The grading code uses the catalog, actual cart, persisted orders and tool traces. Clarification and refusal checks include text heuristics and are not a general measure of conversational quality.

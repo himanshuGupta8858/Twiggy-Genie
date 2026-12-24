@@ -1,0 +1,36 @@
+{
+  "name": "twiggy-genie",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.2.0"
+  },
+  "workspaces": [
+    "packages/shared",
+    "apps/server",
+    "apps/web"
+  ],
+  "scripts": {
+    "eval": "tsx --conditions=development evals/run_evals.ts",
+    "dev": "concurrently --kill-others --names api,web \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:web": "npm run dev -w @twiggy/web",
+    "smoke:web": "node scripts/smoke-web.mjs",
+    "verify:live": "node scripts/verify-deployed.mjs",
+    "dev:server": "npm run dev -w @twiggy/server",
+    "start": "npm start -w @twiggy/server",
+    "build": "npm run build --workspaces",
+    "typecheck": "npm run typecheck --workspaces && tsc -p tsconfig.tests.json",
+    "test": "npm run test --workspaces --if-present",
+    "db:migrate": "npm run db:migrate -w @twiggy/server",
+    "db:seed": "npm run db:seed -w @twiggy/server",
+    "db:verify": "npm run db:verify -w @twiggy/server"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "concurrently": "^10.1.0",
+    "playwright-core": "^1.66.1",
+    "tsx": "^4.21.0",
+    "typescript": "~5.9.3"
+  }
+}
