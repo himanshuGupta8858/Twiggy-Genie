@@ -22,6 +22,11 @@ async function run(work: () => Promise<Record<string, unknown>>): Promise<CallTo
     const text = JSON.stringify(await work());
     return { content: [{ type: "text", text }], structuredContent: JSON.parse(text) };
   } catch (error) {
+    // The MCP contract groups expired and consumed previews under one code.
+    // REST keeps its detailed codes and HTTP status. MCP callers still get the reason.
+    if (error instanceof AppError && (error.code === "CONFIRMATION_EXPIRED" || error.code === "CONFIRMATION_ALREADY_USED")) {
+      return toolError("INVALID_CONFIRMATION", error.message, { reason: error.code });
+    }
     if (error instanceof AppError) return toolError(error.code, error.message, error.details);
     if (error instanceof ZodError) return toolError("VALIDATION_ERROR", "Invalid tool arguments.", error.issues);
     console.error("MCP tool execution failed", error);

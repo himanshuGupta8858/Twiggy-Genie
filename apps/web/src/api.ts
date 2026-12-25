@@ -7,7 +7,7 @@ export type Profile = {
 export type Session = { token: string; user: Profile };
 export type MealContext = {
   city: City; time_slot: string; ist_hour: number;
-  weather: { condition: string; temperature_c: number | null; source: "open-meteo" | "fallback" };
+  weather: { condition: string; temperature_c: number | null; source: "open-meteo" | "met.no" | "fallback" };
   suggestions: { label: string; prompt: string; tag: string }[];
 };
 export type Language = "en-IN" | "hi-IN";

@@ -150,16 +150,45 @@ test("two empty searches end the turn without a third model request or an automa
   assert.equal(turn.tool_calls.length, 2);
   assert.deepEqual(turn.cart.items, []);
   const yes = await ask(profile, "Yes", add("D0601"), "Done.");
-  guarded(yes, "CLARIFICATION_REQUIRED");
+  assert.deepEqual(yes.tool_calls, []);
+  assert.equal(yes.usage.totalTokens, 0);
   assert.deepEqual(yes.cart.items, []);
 });
 
-test("vague and orphaned edits cannot mutate the cart, even if a model guesses a dish", async () => {
+test("empty searches suggest a verified local alternative without authorizing any edits", async () => {
+  const { profile } = await account({ city: "Pune", allergens: ["peanut"], budget: 400 });
+  const model = mock(["search_restaurants", { query: "Paneer Biryani", max_price: 350 }],
+    ["search_restaurants", { cuisine: "Biryani" }]);
+  const turn = await runAgentTurn(profile, { message: "Order paneer biryani without gluten", overrideModel: model });
+  assert.equal(model.doStreamCalls.length, 2);
+  assert.equal(turn.tool_calls.length, 3);
+  assert.ok(turn.tool_calls.every(c => !c.isError && c.name === "search_restaurants"));
+  assert.match(turn.reply, /paneer biryani.*Pune.*peanut.*gluten.*alternative.*paneer.*₹/i);
+  const restaurants = turn.tool_calls.at(-1)!.result.restaurants as { name: string; city: string;
+    sample_safe_dishes: { name: string; price: number; allergens: string[] }[] }[];
+  assert.ok(restaurants.some(r => r.city === "Pune" && r.sample_safe_dishes.some(d =>
+    !d.allergens.some(a => ["peanut", "gluten"].includes(a)) && d.price <= 350 &&
+    turn.reply.includes(d.name + " (" + r.name + ", ₹" + d.price + ","))));
+  assert.deepEqual(turn.cart.items, []);
+  for (const message of ["Yes", "Yes"]) {
+    const next = await ask(profile, message, add("D0404"));
+    assert.equal(next.usage.totalTokens, 0);
+    assert.deepEqual(next.cart.items, []);
+    assert.equal(next.order, null);
+  }
+});
+
+test("vague and orphaned edits stream exactly one question without contacting the model", async () => {
   const { profile } = await account();
   for (const message of ["something nice", "make it two"]) {
-    const turn = await ask(profile, message, add("D0005"), "Kya pasand hai? Teekha ya halka?");
+    const model = mock(add("D0005"), "Kya pasand hai? Teekha ya halka?");
+    const deltas: unknown[] = [];
+    const turn = await runAgentTurn(profile, { message, overrideModel: model,
+      onEvent: (name, data) => { if (name === "text_delta") deltas.push(data.delta); } });
+    assert.deepEqual(deltas, [turn.reply]);
+    assert.equal(model.doStreamCalls.length, 0);
     assert.match(turn.reply, /^(Would you prefer|Which dish)/);
-    guarded(turn, "CLARIFICATION_REQUIRED");
+    assert.deepEqual(turn.tool_calls, []);
     assert.deepEqual(turn.cart.items, []);
     assert.equal(turn.reply.match(/\?/g)?.length, 1);
   }
@@ -170,7 +199,8 @@ test("a bare yes cannot choose or preview an unrequested substitute after altern
   await ask(profile, "order ten paneer biryanis", "Would you prefer Paneer Butter Masala or Kadai Paneer?");
   for (const message of ["Yes", "Yes"]) {
     const turn = await ask(profile, message, add("D0404", 10), add("D0417", 10), preview, "Ready.");
-    assert.ok(turn.tool_calls.every(c => c.errorCode === "CLARIFICATION_REQUIRED"));
+    assert.deepEqual(turn.tool_calls, []);
+    assert.equal(turn.usage.totalTokens, 0);
     assert.match(turn.reply, /Which dish and quantity/);
     assert.deepEqual(turn.cart.items, []);
     assert.equal(turn.order, null);
@@ -282,7 +312,8 @@ test("both a budget overrun alone and a high total require two distinct approval
     assert.match(first.reply, /₹400/);
     if (quantity === 6) assert.match(first.reply, /₹2,000/);
     const second = await ask(profile, "yes", place(p.confirmation_id, true), "Approved.");
-    guarded(second, "HIGH_VALUE_CONFIRMATION_REQUIRED");
+    assert.deepEqual(second.tool_calls, []);
+    assert.equal(second.usage.totalTokens, 0);
     assert.equal(second.order, null);
     assert.match(second.reply, /confirm again/);
     const third = await ask(profile, "go ahead", place(p.confirmation_id), place(p.confirmation_id, true), "Placed.");

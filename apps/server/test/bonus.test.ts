@@ -61,7 +61,10 @@ test("Hinglish accepts only whole approvals and keeps ambiguous edits out of the
   for (const message of ["kuch accha sa", "do kar do", "nahi mat karo", "ruko"]) {
     const turn = await runAgentTurn(profile, { message, overrideModel: mock(
       ["add_to_cart", { dish_id: "D0001", quantity: 2 }], "Kya pasand hai?") });
-    assert.equal(turn.tool_calls[0]?.errorCode, "CLARIFICATION_REQUIRED");
+    if (message === "kuch accha sa" || message === "do kar do") {
+      assert.deepEqual(turn.tool_calls, []);
+      assert.equal(turn.usage.totalTokens, 0);
+    } else assert.equal(turn.tool_calls[0]?.errorCode, "CLARIFICATION_REQUIRED");
     assert.equal(turn.cart.items.length, 0);
   }
   const stop = await runAgentTurn(profile, { message: "order cancel mat karo",
@@ -84,7 +87,8 @@ test("Hinglish agent with live MCP waits for a second approval above budget and 
   const second = await runAgentTurn(profile, { message: "haan order kar do", overrideModel: place() });
   assert.equal(second.order, null);
   assert.match(second.reply, /₹300.*₹2,000.*Ek baar aur/);
-  assert.equal(second.tool_calls[0]?.errorCode, "HIGH_VALUE_CONFIRMATION_REQUIRED");
+  assert.deepEqual(second.tool_calls, []);
+  assert.equal(second.usage.totalTokens, 0);
   const final = await runAgentTurn(profile, { message: "haan ji", overrideModel: place() });
   assert.equal(final.order?.total, 2058);
 });
@@ -127,6 +131,28 @@ test("city weather shares in-flight requests, maps rain and falls back on networ
     assert.deepEqual(await weatherFor("Pune"), a);
     assert.equal(weather.mock.callCount(), 1);
     assert.equal((await weatherFor("Mumbai")).source, "fallback");
+  } finally {
+    process.env.DISABLE_EXTERNAL_WEATHER = "true";
+    weather.mock.restore();
+  }
+});
+
+test("a failed primary forecast uses the city-level backup and caches the result", async t => {
+  const weather = t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    if (url.includes("open-meteo")) return new Response(null, { status: 429 });
+    assert.match(url, /api\.met\.no.*lat=28.6139&lon=77.2090/);
+    assert.match(new Headers(options.headers).get("user-agent")!, /TwiggyGenie/);
+    return Response.json({ properties: { timeseries: [{ time: new Date(Date.now() - 1000).toISOString(), data: {
+      instant: { details: { air_temperature: 19 } },
+      next_1_hours: { summary: { symbol_code: "rainshowersandthunder_day" } },
+    } }] } });
+  });
+  process.env.DISABLE_EXTERNAL_WEATHER = "false";
+  try {
+    const result = await weatherFor("Delhi");
+    assert.deepEqual(result, { source: "met.no", condition: "Thunderstorms", temperature_c: 19 });
+    assert.deepEqual(await weatherFor("Delhi"), result);
+    assert.equal(weather.mock.callCount(), 2);
   } finally {
     process.env.DISABLE_EXTERNAL_WEATHER = "true";
     weather.mock.restore();

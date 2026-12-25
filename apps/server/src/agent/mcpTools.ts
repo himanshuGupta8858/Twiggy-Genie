@@ -28,8 +28,8 @@ function failure(code: string, message: string) {
 
 // Profile checks always run again inside MCP. A chat request can further restrict this turn.
 function extraRestrictions(message: string, user: User) {
-  const excludes = /\b(?:no|without|avoid(?:ing)?|allergic to|bina)\s+(peanuts?|tree[ _-]?nuts?|eggs?|soy|gluten|dairy|shellfish)\b/gi;
-  const allergens = Array.from(message.matchAll(excludes), m => normalizeAllergen(m[1]!))
+  const excludes = /\b(?:no|without|avoid(?:ing)?|allergic to|bina)\s+(peanuts?|tree[ _-]?nuts?|eggs?|soy|gluten|dairy|shellfish)\b|\b(peanuts?|tree[ _-]?nuts?|eggs?|soy|gluten|dairy|shellfish)[ -](?:free|allergy)\b/gi;
+  const allergens = Array.from(message.matchAll(excludes), m => normalizeAllergen((m[1] ?? m[2])!))
     .filter(a => !user.allergens.some(known => known === a));
   const diet = /\b(?:jain|bina pyaz lehsun)\b/i.test(message) ? "jain"
     : /\b(?:veg|vegetarian)\b/i.test(message) && !/\bnon[- ]?veg(?:etarian)?\b/i.test(message)
@@ -93,16 +93,60 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
   const stop = /\b(?:mat karo|mat karna|ruko|nahi+ karna)\b|^(?:nahi+|mat)[.!?]*$/i.test(message);
   const requestedName = /\bfrom\s+([\p{L} '&-]+\s+\d+)\b/iu.exec(message)?.[1];
 
-  function emptySearchReply() {
+  async function emptySearchReply() {
     const avoided = [...new Set([...user.allergens, ...constraints?.allergens ?? []])]
       .map(a => a.replaceAll("_", " ")).join(", ");
-    const target = requestedName ? " “" + requestedName + "”" : "";
-    if (approval.hindi) {
-      return `${target.trim() || "Is request"} ke liye koi match nahi mila.` +
-        (avoided ? ` Main ${avoided} se bachne ka dhyan rakhunga.` : "") + " Ab kis dish ke liye dekhun?";
+    const first = calls[0]?.args;
+    const target = requestedName ?? message.match(/\b(?:chicken|paneer|veg|mutton)\s+biryanis?\b/i)?.[0]
+      ?? first?.query ?? first?.cuisine;
+    const label = typeof target === "string" && /^[\p{L}\d '&-]{1,60}$/u.test(target) ? " “" + target + "”" : "";
+    const reason = approval.hindi
+      ? user.city + " mein" + (label || " is request") + " ke liye koi match nahi mila." +
+        (avoided ? " Main " + avoided + " se bachne ka dhyan rakhunga." : "")
+      : "I found no matches" + (label ? " for" + label : "") + " in " + user.city + " with those filters." +
+        (avoided ? " I’ll keep avoiding " + avoided + "." : "");
+    const ask = approval.hindi ? " Ab kis dish ke liye dekhun?" : " Which other dish would you like me to check?";
+    if (requestedName || cart.items.length || calls.some(c => c.result.city !== user.city)) return reason + ask;
+
+    // Relax only the dish name and cuisine. A suggestion is never an edit or a checkout preview.
+    const searches = calls.map(c => schema.searchInput.parse(c.args));
+    const cap = message.match(/(?:under|within|below|up to)\s*₹?\s*(\d+)|(\d+)\s*ke andar/i);
+    const eta = message.match(/(\d+)\s*min(?:ute)?s?\b/i);
+    const max_price = Math.min(user.budget, Number(cap?.[1] ?? cap?.[2] ?? Infinity),
+      ...searches.map(s => s.max_price ?? Infinity));
+    const max_eta_minutes = Math.min(Number(eta?.[1] ?? Infinity), ...searches.map(s => s.max_eta_minutes ?? Infinity));
+    const diet = constraints?.diet ?? user.diet;
+    // Keep a requested main ingredient when a particular preparation isn't available.
+    const ingredient = message.match(/\b(chicken|paneer|mutton|mushroom|tofu|fish|prawn)\s+biryanis?\b/i)?.[1];
+    const filters = {
+      city: user.city, diet, max_price, limit: 5,
+      ...(ingredient && { query: ingredient }),
+      veg_only: searches.some(s => s.veg_only || s.diet === "veg"),
+      jain_only: searches.some(s => s.jain_only || s.diet === "jain"),
+      min_spice: Math.max(...searches.map(s => s.min_spice ?? 0)),
+      max_spice: Math.min(...searches.map(s => s.max_spice ?? 5)),
+      min_rating: Math.max(...searches.map(s => s.min_rating ?? 0)),
+      ...(Number.isFinite(max_eta_minutes) && { max_eta_minutes }),
+    };
+    const result = await execute(randomUUID(), "search_restaurants", filters);
+    if (result.error) return reason + ask;
+    const { restaurants } = calls.at(-1)!.result as z.infer<typeof schema.searchOutput>;
+    const option = restaurants.flatMap(r => r.sample_safe_dishes
+      .filter(d => r.is_open && r.city === user.city && d.is_safe_for_user &&
+        !getDishSafetyViolations(d, { diet, allergens: constraints?.allergens ?? [] }).length &&
+        searches.every(s => !s.diet || !getDishSafetyViolations(d, { diet: s.diet, allergens: [] }).length))
+      .map(d => d.name + " (" + r.name + ", ₹" + d.price + ", " + d.eta_minutes + " min)"))[0];
+    if (!option) {
+      if (!approval.hindi && cap) return reason + " I couldn’t find a suitable alternative within ₹" +
+        max_price + " either. Which other dish or budget would you like to try?";
+      return reason + ask;
     }
-    return `I found no matches${target ? " for" + target : ""} with those filters.` +
-      (avoided ? ` I’ll keep avoiding ${avoided}.` : "") + " Which other dish would you like me to check?";
+    if (approval.hindi) {
+      return reason + " Ek aur option hai " + option + " per plate. Kaunsi dish aur kitni plates chahiye?";
+    }
+    const prefix = /\b(?:desserts?|sweet|mithai|meetha)\b/i.test(message)
+      ? " If you’re open to a different snack, I found " : " One alternative is ";
+    return reason + prefix + option + " per serving. Which dish and quantity would you like?";
   }
 
   function guard(name: string, args: Data) {

@@ -12,7 +12,7 @@ export function chatModel(pool) {
     ["preview_order", {}], "Here's your cart.", "I kept your cart unchanged.",
     ["search_restaurants", { query: "Mysore Masala Dosa" }],
     ["add_to_cart", { dish_id: "D0001", quantity: 1 }], ["preview_order", {}],
-    "I've found a **Mysore Masala Dosa** for you.", "Please confirm again.",
+    "I've found a **Mysore Masala Dosa** for you.",
     ["place_order", { confirm_high_value: true }], "Your order is on its way.",
     ["add_to_cart", { dish_id: "D0010", quantity: 1 }], "This dish contains peanut.",
     ["add_to_cart", { dish_id: "D0005", quantity: 1 }], ["preview_order", {}],
@@ -257,6 +257,8 @@ async function captureVoiceChecks(page, click, text, checkView) {
   await page.evaluate(() => window.testMic.onresult({ results: [
     { isFinal: true, 0: { transcript: "bhai kuch teekha" } },
   ] }));
+  // The recognition event schedules a React state update. Wait for the rendered draft.
+  await page.waitForFunction(() => document.querySelector("textarea")?.value === "bhai kuch teekha");
   assert.equal(await page.getByLabel("Message Genie").inputValue(), "bhai kuch teekha");
   const nextChat = () => page.waitForRequest(req => req.url().endsWith("/api/chat") && req.method() === "POST");
   const dictated = nextChat();

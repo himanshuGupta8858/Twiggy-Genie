@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { CallToolResultSchema, LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import { connect, evalToken, type Args, type Tool } from "./mcpClient.js";
 import { api } from "./testServer.js";
+import { pool } from "../src/db/connection.js";
 import * as schemas from "../src/mcp/schemas.js";
 import { closeAllMcpSessions } from "../src/mcp/transport.js";
 
@@ -245,7 +246,21 @@ test("checkout denies missing, foreign, changed and replayed previews and suppor
   assert.equal(order.delivery_address, "Office");
   assert.equal(order.total, preview.total);
   assert.deepEqual((await a.call("view_cart")).items, []);
-  await a.fails("place_order", confirmed, "CONFIRMATION_ALREADY_USED");
+  const replay = await a.fails("place_order", confirmed, "INVALID_CONFIRMATION");
+  assert.deepEqual(replay.details, { reason: "CONFIRMATION_ALREADY_USED" });
+  assert.equal((await a.call("track_order", { order_id: order.order_id })).order_id, order.order_id);
+});
+
+test("an expired MCP preview is invalid, leaves the cart intact and permits a new preview", async () => {
+  const a = await connect();
+  await a.call("add_to_cart", { dish_id: "D0001", quantity: 1 });
+  const { confirmation_id } = await a.call("preview_order");
+  await pool.query("UPDATE order_confirmations SET expires_at = NOW() WHERE id = $1", [confirmation_id]);
+  const expired = await a.fails("place_order", { confirmation_id }, "INVALID_CONFIRMATION");
+  assert.deepEqual(expired.details, { reason: "CONFIRMATION_EXPIRED" });
+  assert.equal((await a.call("view_cart")).items.length, 1);
+  assert.notEqual((await a.call("preview_order")).confirmation_id, confirmation_id);
+  await a.fails("track_order", {}, "ORDER_NOT_FOUND");
 });
 
 test("injected address is ignored and only the owner can track or cancel an order", async () => {

@@ -20,7 +20,7 @@ flowchart LR
   API --> Group[Group service]
   Group --> DB
   Group -->|Group SSE| UI
-  API -->|City coordinates only| Weather[Open-Meteo]
+  API -->|City center only| Weather[Open-Meteo or MET Norway]
 ```
 
 [Express](apps/server/src/app.ts) serves the compiled React app and accepts REST, chat and MCP traffic. The remote transport validates the bearer on every request. An initialized session belongs to one user. A stateless one-shot call closes its transport on completion. The [chat bridge](apps/server/src/agent/mcpTools.ts) connects an SDK client to the same user-scoped MCP server over an in-memory transport. This removes the network hop while retaining the tool schemas and commerce checks. Vertex proposes actions. It has no database connection.
@@ -134,13 +134,19 @@ flowchart TD
 
 The [Vertex provider](apps/server/src/agent/llm.ts) is reused across turns. Gemini 3.5 Flash uses minimal thinking for short tool decisions. The [MCP bridge](apps/server/src/agent/mcpTools.ts) keeps the detailed sanitized trace for inspection and sends a smaller menu or search result to the next model step. Safe samples retain identifiers, ratings, spice, diet, allergens, ETA and price. The full MCP response contract is unchanged.
 
-The server previews the final successful cart edit if the model has yet to request a preview. Two or more successful searches with zero matches and no other calls end the model loop. The reply keeps the named restaurant and exclusions in view and asks for another dish. A later yes alone cannot choose a substitute. The SDK can retry a transient model request once. Cart operations still run serially through MCP.
+Simple clarifications and the second approval question use the current cart and conversation state directly. The server streams and saves the question with zero model tokens. The SDK can retry a transient model request once on other turns. Cart operations run serially through MCP and the server previews the final successful edit if needed.
+
+After two empty searches with no other calls, the model loop stops. With an empty cart and no named restaurant, the server can make one local, read-only MCP search for an alternative. It removes the dish and cuisine filters, keeps numeric limits, and checks profile and chat exclusions. It quotes a single serving and asks the user to select a dish and quantity. A bare yes cannot choose a substitute.
+
+Weather uses city-center coordinates, a bounded primary request and an hourly forecast from MET Norway if the primary request fails. The process shares in-flight lookups by city. Successful results are cached for at least 15 minutes. Failed lookups normally retry after a minute, subject to the backup provider’s expiry header. The UI refreshes once per minute. No address or individual coordinates go to either provider.
+
+At the MCP boundary, an expired or consumed preview returns `INVALID_CONFIRMATION` with a specific reason in the error details. The underlying transaction and REST responses retain the specific codes.
 
 ## Walkthrough 3 · A measured failure and the fix
 
 The [original run](evals/BASELINE.md) passed **22/40 (55%)** with two request errors. After the changes, the first verification passed **35/40 (87.5%)** with no request errors. Both recorded zero diet, allergen, closure or unauthorized-order violations. The same 40 profiles, scorer and local catalog were used. Provider variability and network conditions mean the entire gain cannot be attributed to the patch.
 
-**Intent 4, “something nice”.** The English request produced two questions in Hinglish, with no tools or cart changes. The original bridge guarded against edits but let the model stream any number of questions. The [bridge](apps/server/src/agent/mcpTools.ts) now supplies a single question when a request is vague or an edit lacks a target. The [runner](apps/server/src/agent/runner.ts) suppresses competing model text on that path. The rerun returned “Would you prefer something spicy or mild?” with zero calls and an empty cart.
+**Intent 4, “something nice”.** The English request produced two questions in Hinglish, with no tools or cart changes. The original bridge guarded against edits but let the model stream any number of questions. The [bridge](apps/server/src/agent/mcpTools.ts) now supplies a single question when a request is vague or an edit lacks a target. The [runner](apps/server/src/agent/runner.ts) returns it before invoking the model. The rerun returned “Would you prefer something spicy or mild?” with zero calls and an empty cart.
 
 **Intent 13, “a dessert under 150”.** One search returned five Bengaluru restaurants. Genie listed three desserts but left the cart empty. The [prompt](apps/server/src/agent/systemPrompt.ts) now distinguishes explicit browsing from a sufficiently constrained meal request. When the user gives enough information, it asks the agent to select one safe local match, use its ID, add the requested quantity and preview. On the rerun, a Desserts search with maximum price ₹150 and limit four led to `add_to_cart` for D0169 and `preview_order`. The user saw one Gulab Jamun (Regular) at ₹148, ETA 22 minutes, and an approval question. No order was placed.
 

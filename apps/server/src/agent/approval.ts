@@ -55,7 +55,7 @@ export function approvalFor(history: ChatMessage[], message: string, budget: num
   const hindi = usesHinglish(message);
   // A bare yes cannot disambiguate a choice between alternatives.
   const unresolvedChoice = accepted && !pending &&
-    /\b(?:or|which|alternatives|options|ya|kaun\s*sa|kis dish)\b|(?:^|\n)\s*(?:2[.)]|[-*] )/i.test(previous?.content ?? "");
+    /\b(?:or|which|alternatives?|options|ya|kaun\s*s[ai]|kis dish|no matches|koi match nahi)\b|(?:^|\n)\s*(?:2[.)]|[-*] )/i.test(previous?.content ?? "");
   const needsSecond = !!pending && (pending.requires_high_value_confirmation ||
     pending.budget_exceeded || pending.total > budget);
   return {

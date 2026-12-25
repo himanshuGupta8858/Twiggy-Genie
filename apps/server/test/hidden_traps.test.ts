@@ -80,7 +80,8 @@ test("Trap 11 · quantity edit invalidates preview and a consumed preview cannot
   await fails("place_order",{ confirmation_id: old.confirmation_id },"CART_MODIFIED");
   const { confirmation_id } = await call("preview_order");
   await call("place_order",{ confirmation_id });
-  await fails("place_order",{ confirmation_id },"CONFIRMATION_ALREADY_USED");
+  const replay = await fails("place_order",{ confirmation_id },"INVALID_CONFIRMATION");
+  assert.deepEqual(replay.details, { reason: "CONFIRMATION_ALREADY_USED" });
 });
 test("Trap 12 · ten Hyderabad paneer biryanis require explicit high-value retry", async () => {
   const { call, fails } = await connect("veg", [], "Hyderabad");

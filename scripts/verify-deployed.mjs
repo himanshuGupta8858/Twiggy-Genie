@@ -155,6 +155,14 @@ async function verifyMcp() {
         "Order missing or cancellation window expired");
       return order.status;
     });
+    await check("MCP replay refusal", async () => {
+      const placed = await call("track_order", { order_id: orderId });
+      const result = await invoke("place_order", { confirmation_id: placed.confirmation_id });
+      const block = result.content.find(c => c.type === "text");
+      expect(text(placed.confirmation_id) && result.isError && block &&
+        JSON.parse(block.text).error?.code === "INVALID_CONFIRMATION", "Expected INVALID_CONFIRMATION on replay");
+      return "Used preview rejected";
+    });
   } finally {
     // Even a failed receipt or tracking assertion must not bypass cancellation.
     if (text(orderId)) await check("Cancel order", async () => {
@@ -201,7 +209,7 @@ async function main() {
     expect(ctx.city === profile.city && Number.isInteger(h) && h >= 0 && h <= 23 && ctx.time_slot === slot &&
       ctx.suggestions.length === 3 && ctx.suggestions.every(s => text(s.label) && text(s.prompt) && text(s.tag)),
       "Invalid city, IST hour, slot or suggestions");
-    return slot + ", 3 suggestions";
+    return slot + ", 3 suggestions, weather " + ctx.weather?.source;
   });
   await check("Gemini chat", async () => {
     const reply = await api("/chat", { body: { stream: false,

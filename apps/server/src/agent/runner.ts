@@ -37,7 +37,7 @@ export function modelFailure(error: unknown, signal?: AbortSignal) {
     : /invalid_grant|invalid jwt|credentials|private key|ENOENT/i.test(reason) ? "credentials"
     : /not found|does not have access/i.test(reason) ? "resource unavailable"
     : /permission denied|forbidden/i.test(reason) ? "permission denied"
-    : /fetch failed|ENOTFOUND|ECONN|ETIMEDOUT/i.test(reason) ? "connection"
+    : /fetch failed|cannot connect|ENOTFOUND|ECONN|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT/i.test(reason) ? "connection"
     : /quota|resource exhausted/i.test(reason) ? "quota"
     : /abort/i.test(reason) ? "aborted" : "provider error";
   return { upstream_status: status, category, attempts: retry?.errors.length ?? 1 };
@@ -70,6 +70,14 @@ export async function runAgentTurn(user: User, options: AgentOptions) {
       reply += delta;
       emit("text_delta", { delta });
     }
+    // A deterministic clarification needs no model request or commerce action.
+    const question = bridge.clarification ?? approval.question;
+    if (question) {
+      write(question);
+      await saveTurn(user.id, session_id, message, reply, bridge.calls);
+      return { session_id, reply, tool_calls: bridge.calls, cart: bridge.cart, order: null, usage,
+        latency_ms: Math.round(performance.now() - start) };
+    }
     // Two empty searches can be explained directly, without another provider round trip.
     const noMatches = () => bridge.calls.length >= 2 && bridge.calls.every(c =>
       c.name === "search_restaurants" && !c.isError && c.result.total_matches === 0);
@@ -90,7 +98,7 @@ export async function runAgentTurn(user: User, options: AgentOptions) {
         }
         if (part.type === "text-delta") {
           options.onModelText?.(part.text);
-          if (!approval.question && !bridge.clarification) write(part.text);
+          write(part.text);
         }
         if (part.type === "finish-step") {
           usage.inputTokens += part.usage.inputTokens ?? 0;
@@ -115,12 +123,8 @@ export async function runAgentTurn(user: User, options: AgentOptions) {
 
     if (!options.signal?.aborted) await bridge.ensurePreview();
     const preview = lastPreview(bridge.calls);
-    if (approval.question) {
-      write(approval.question);
-    } else if (bridge.clarification) {
-      write(bridge.clarification);
-    } else if (noMatches()) {
-      write((reply.trim() ? "\n\n" : "") + bridge.emptySearchReply());
+    if (noMatches()) {
+      write((reply.trim() ? "\n\n" : "") + await bridge.emptySearchReply());
     } else if (preview) {
       const normalized = reply.replaceAll(",", "");
       const complete = normalized.includes(`₹${preview.total}`) && reply.includes(preview.delivery_address) &&

@@ -1,6 +1,6 @@
 # Twiggy Genie
 
-**Deployed URL** — `https://<your-live-url>` (replace before submission)
+**Deployed URL** — [twiggy-genie-2luh.onrender.com](https://twiggy-genie-2luh.onrender.com) · [Remote MCP endpoint](https://twiggy-genie-2luh.onrender.com/mcp)
 
 Twiggy is a food ordering demo for six Indian cities. The same PostgreSQL catalog of 120 restaurants and 3,000 dishes powers three interfaces.
 
@@ -85,14 +85,18 @@ Use the global `~/.cursor/mcp.json` for private headers, or an untracked `.curso
 
 To test checkout, call `add_to_cart` with `{"dish_id":"D0001","quantity":1}` for the profile above and call `preview_order` with `{}`. Check the address, total and warnings with the user. Only after approval, submit `place_order` with `{"confirmation_id":"<preview value>"}`. Collect a second approval above ₹2,000 before supplying `confirm_high_value: true`. The ID expires after ten minutes and can be used only once.
 
+For MCP clients, missing, unknown, foreign, expired and used IDs return `INVALID_CONFIRMATION`. Inspect `error.details.reason` for `CONFIRMATION_EXPIRED` or `CONFIRMATION_ALREADY_USED`. REST retains those specific error codes. A changed cart returns `CART_MODIFIED` and needs a new preview.
+
 ## Bonus features
 
 - Ask “bhai kuch teekha veg bhej 300 ke andar” or “kam teekha”. Hinglish approvals follow the same preview and budget checks.
 - Use the microphone to fill an editable draft in `en-IN` or `hi-IN`. **Read aloud** speaks completed replies. Availability depends on the browser, secure origin and microphone permission.
 - Select **Cart → Group Order**. Anyone with the `/group/:code` link can edit named picks. The authenticated host imports compatible items once, reviews skipped dishes and checks out separately.
-- Three suggestion chips use IST, city-level Open-Meteo weather, diet, allergens and budget. Set `DISABLE_EXTERNAL_WEATHER=true` to use time and profile alone.
+- Three suggestion chips use IST, diet, allergens, budget and weather at the city center. The server tries [Open-Meteo](https://open-meteo.com/) first, then [MET Norway](https://api.met.no/doc/TermsOfService) hourly forecast data adapted to meal suggestions under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). If neither responds, the UI shows **Weather offline** and keeps time and profile suggestions. Set `DISABLE_EXTERNAL_WEATHER=true` to skip both providers.
 
 After building, run `npm run check:voice` with local PostgreSQL and Chrome available. Set `CHROME_PATH` outside the default Windows installation. Click the microphone and say “something spicy”. Chrome may send speech to its recognition service. The check waits for the keyword, submits a fixed meal request to live Vertex (billable), verifies a preview and checks browser speech playback. It stops before checkout and removes the test schema.
+
+For the deployed version, run `npm run check:voice -- https://twiggy-genie-2luh.onrender.com`. This creates a persistent test account on the deployment. It sends only the fixed test prompt to chat and leaves the preview unconfirmed.
 
 ## Tests and live evaluation
 
@@ -110,7 +114,11 @@ Tests and browser checks use temporary schemas with offline AI fixtures. The [15
 
 ## Live evaluation results
 
-**Pre-deployment status.** The later [production hardening checks](evals/OBSERVATIONS.md) returned 32/40 at three workers and 32/40 at two workers. Vertex then throttled all 40 sequential requests before tool execution. The local deployment verifier passed 14/15 checks. Verify provider capacity and retest chat before public submission.
+**Module 13, local server with US Vertex.** The [full first run](evals/MODULE13.md) passed 24/40 (60%). Twelve intents had provider request errors, four had no matching cart and the grader recorded zero constraint violations. Median agent latency was 5.722 s and p95 was 22.891 s including failures. The run averaged 1.57 tool calls and reported 182,684 tokens (estimated US$0.3266). All six clarification cases returned in 37–89 ms without a model call. The run prompted a refinement to preserve the main ingredient when offering biryani alternatives. Neither unavailable items nor provider errors are excluded from the denominator.
+
+**Render baseline before Module 13.** All 40 supplied intents ran through the deployed API with fresh profiles and the same grader. 35 passed (87.5%), with zero constraint violations and zero request errors. Per-intent agent latency was 5.528 s at p50 and 9.130 s at p95. The run averaged 2.375 tool calls and used 291,188 reported tokens (estimated US$0.5191).
+
+**Earlier pre-deployment status.** The [production hardening checks](evals/OBSERVATIONS.md) returned 32/40 at three workers and 32/40 at two workers. Vertex then throttled all 40 sequential requests before tool execution. The local deployment verifier passed 14/15 checks.
 
 The table below records the performance run used in the demo. Two subsequent 40-intent MCP compatibility checks recorded 29/40 with seven HTTP 502 responses and 34/40 with one HTTP 502 response. Both recorded zero constraint violations. The remaining request error on intent 40 passed in isolation when Genie explained the egg allergy and left the cart empty. That retry is excluded from both scores.
 
@@ -159,10 +167,10 @@ For a local HTTP 429, check `Retry-After` and the error code. `RATE_LIMITED` ind
 
 ### Live Deployment & Verification
 
-Replace the placeholder with your Render or Cloud Run origin and run this from the project root.
+From the project root, verify the public deployment or substitute your own HTTPS origin.
 
 ```sh
-npm run verify:live -- https://<your-live-url>
+npm run verify:live -- https://twiggy-genie-2luh.onrender.com
 ```
 
 The [verifier](scripts/verify-deployed.mjs) also accepts `BASE_URL` and defaults to `http://127.0.0.1:3001` for `npm start`. It creates a fresh eval account, places and cancels a simulated order, checks suggestions, sends one billable chat request and opens a public group. These test records remain on the target. A failed check returns a nonzero exit code.

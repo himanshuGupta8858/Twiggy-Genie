@@ -1,8 +1,26 @@
 import { chromium } from "playwright-core";
-import { withDemo, openChat } from "./demo-session.mjs";
+import { openChat, withDemo } from "./demo-session.mjs";
+
+async function withVoiceSession(work) {
+  const target = process.argv[2];
+  if (!target) return withDemo(work);
+  const url = new URL(target);
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("Provide an HTTPS deployment origin");
+  }
+  const response = await fetch(url.origin + "/api/eval/token", {
+    method: "POST", redirect: "error", headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(90000),
+    body: JSON.stringify({ city: "Bengaluru", diet: "veg", allergens: ["peanut"], budget: 300 }),
+  });
+  if (!response.ok) throw new Error("Sandbox setup failed with HTTP " + response.status);
+  const { token } = await response.json();
+  if (!token) throw new Error("No sandbox token returned");
+  await work({ origin: url.origin, token });
+}
 
 // An interactive check. Only the user can start the microphone. No recording or transcript logging.
-await withDemo(async session => {
+await withVoiceSession(async session => {
   const browser = await chromium.launch({ headless: false,
     executablePath: process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe" });
   try {
@@ -21,7 +39,8 @@ await withDemo(async session => {
     }, message);
     // Never forward free-form microphone input. Only the designated test query can reach the test server.
     const query = "Order something spicy under ₹300 in 30 minutes. No peanuts.";
-    await page.route("**/api/chat", route => route.request().postDataJSON().message === query
+    await page.route("**/api/chat", route => route.request().url() === session.origin + "/api/chat" &&
+      route.request().postDataJSON().message === query
       ? route.continue() : route.abort());
     await info("Voice check · Click the microphone and allow access. Say “something spicy”. No need to press Send.");
     console.log("Ready for native speech input.");
