@@ -1,4 +1,5 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { isDeepStrictEqual } from "node:util";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 
@@ -49,7 +50,13 @@ async function api(path, { body, status = 200, auth = true } = {}) {
   });
   const result = await response.json().catch(() => null);
   const code = result?.error?.code;
-  expect(response.status === status, "HTTP " + response.status + (code === "LLM_ERROR" ? " LLM_ERROR" : ""));
+  const upstream = result?.error?.details?.upstream_status;
+  const id = response.headers.get("x-request-id");
+  const provider = code === "LLM_ERROR" && Number.isInteger(upstream) && upstream >= 400 && upstream <= 599
+    ? " (upstream HTTP " + upstream + ")" : "";
+  const request = id && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) ? " request " + id : "";
+  const known = ["LLM_ERROR", "RATE_LIMITED", "CHAT_BUSY", "CHAT_DAILY_LIMIT"].includes(code);
+  expect(response.status === status, "HTTP " + response.status + (known ? " " + code : "") + provider + request);
   expect(result && !result.error, "Expected successful JSON");
   return result;
 }
@@ -86,14 +93,30 @@ async function verifyMcp() {
       for (const r of restaurants) {
         expect(r.city === profile.city && r.is_open === true && !["R013","R091"].includes(r.id), "Closed or non-local match");
         expect(r.sample_safe_dishes.length > 0, "Missing safe sample");
+        expect(r.safe_dish_count === r.matching_safe_dish_count && r.safe_dish_count >= r.sample_safe_dishes.length &&
+          isDeepStrictEqual(r.matching_dishes, r.sample_safe_dishes), "Search aliases differ");
         for (const d of r.sample_safe_dishes) {
           expect(d.is_safe_for_user === true && d.veg_type === "veg" && !d.allergens.includes("peanut") &&
             d.restaurant_id === r.id && d.spice_level >= 4 && d.price > 0 && d.price <= 300 &&
-            d.eta_minutes > 0 && d.eta_minutes <= 30, "Unsafe or out-of-range sample");
+            d.estimated_eta_minutes === d.eta_minutes && d.eta_minutes > 0 && d.eta_minutes <= 30,
+            "Unsafe or out-of-range sample");
           dish ??= d;
         }
       }
       return total_matches + " open Bengaluru matches";
+    });
+    const menuOK = await check("MCP menu fields", async () => {
+      const input = { restaurant_id: "R001" };
+      const full = await call("get_menu", { ...input, include_unsafe: true });
+      const safe = await call("get_menu", { ...input, include_unsafe: false });
+      const legacy = await call("get_menu", { ...input, safe_only: true });
+      expect(full.restaurant.eta_minutes === full.restaurant.travel_minutes &&
+        full.dishes.every(d => d.estimated_eta_minutes === d.eta_minutes &&
+          d.eta_minutes === d.prep_minutes + full.restaurant.eta_minutes), "Menu ETA mismatch");
+      expect(safe.dishes.length > 0 && safe.dishes.length < full.dishes.length &&
+        isDeepStrictEqual(safe.dishes, full.dishes.filter(d => d.is_safe_for_user)) &&
+        isDeepStrictEqual(legacy, safe), "Menu safety filters differ");
+      return "Both safety filters and ETA names agree";
     });
     const allergyOK = await check("Peanut guard", async () => {
       const before = await call("view_cart");
@@ -108,7 +131,7 @@ async function verifyMcp() {
       expect((await call("view_cart")).items.length === 0, "Rejected item reached cart");
       return "ALLERGEN_VIOLATION, cart empty";
     });
-    if (!searchOK || !allergyOK) return;
+    if (!searchOK || !menuOK || !allergyOK) return;
 
     if (!await check("Cart and placement", async () => {
       const matches = cart => cart.items.length === 1 && cart.items[0].dish_id === dish.id &&

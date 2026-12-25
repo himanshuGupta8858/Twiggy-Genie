@@ -100,6 +100,12 @@ export async function ensureSchema(): Promise<void> {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      CREATE TABLE IF NOT EXISTS chat_daily_usage (
+        day DATE PRIMARY KEY,
+        turns INTEGER NOT NULL CHECK (turns >= 0),
+        reported_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reported_tokens >= 0)
+      );
+
       CREATE TABLE IF NOT EXISTS chat_messages (
         id UUID PRIMARY KEY,
         user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

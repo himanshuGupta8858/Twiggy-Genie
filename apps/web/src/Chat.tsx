@@ -36,12 +36,31 @@ function Suggestions({ g }: { g: Genie }) {
   </div>;
 }
 
+const progress: Record<string, string> = {
+  search_restaurants: "Checking local matches…", get_menu: "Comparing dishes…",
+  add_to_cart: "Checking the cart total…", view_cart: "Reviewing your cart…",
+  preview_order: "Preparing your summary…", place_order: "Checking order status…",
+  track_order: "Looking up your order…", cancel_order: "Checking cancellation status…",
+};
+
+function outcome(t: Trace) {
+  const r = t.result;
+  if (!r) return progress[t.name];
+  if (t.isError) return "";
+  if (typeof r.total_matches === "number") return r.total_matches + (r.total_matches === 1 ? " match" : " matches");
+  if (Array.isArray(r.dishes)) return r.dishes.length + (r.dishes.length === 1 ? " dish" : " dishes");
+  if (typeof r.status === "string" && Object.hasOwn(statuses, r.status)) return statuses[r.status as OrderStatus];
+  if (typeof r.total === "number") return money(r.total) +
+    (r.estimated_eta_minutes ? " · " + r.estimated_eta_minutes + " min" : "");
+  return "";
+}
+
 function Tool({ entry: t }: { entry: Trace }) {
   const waiting = t.isError === undefined;
   return <details className={"trace " + (t.isError ? "blocked" : "")}>
     <summary>
       <ChevronDown size={14}/><code>{t.name}</code>
-      <span>{Object.entries(t.args).map(([key,v]) => `${key}=${String(v)}`).join(" · ")}</span>
+      <span>{outcome(t)}</span>
       <small>{t.durationMs !== undefined && `${t.durationMs} ms`}</small>
       <b>{waiting ? "Running" : t.guardrailTriggered ? "Guardrail Blocked" : t.isError ? "Error" : "OK"}</b>
       {t.errorCode && <code className="code">{t.errorCode}</code>}
@@ -63,7 +82,8 @@ function Approval({ g, preview: p, current, again = false }: { g: Genie; preview
   const active = current && !expired && !changed;
   const warnings = [...p.warnings];
   if (p.total > g.user.budget && p.user_budget !== g.user.budget) warnings.push("Above your current budget of " + money(g.user.budget) + ".");
-  return <section className="preview">
+  return <section className={"preview" + (active ? " active" : "")}>
+    {active && <div className="review-label">{again ? "Second confirmation" : "Review before ordering"}</div>}
     <div className="row-between"><strong>{p.restaurant_name}</strong><span className="eta"><Clock3/>{p.estimated_eta_minutes} min</span></div>
     <div className="my-3 space-y-2">{p.items.map(i => <div key={i.dish_id} className="row-between">
       <span className="flex items-center gap-2"><DietIcon type={i.veg_type}/>{i.quantity} × {i.name}</span>{money(i.line_total)}
@@ -90,8 +110,9 @@ function Update({ event, open }: { event: Milestone; open: () => void }) {
   </button>;
 }
 function richText(text: string): ReactNode {
-  return text.replace(/^\*\s+/gm, "• ").split(/(\*\*[^*\n]+\*\*)/g).map((s,i) =>
-    s.startsWith("**") && s.endsWith("**") ? <strong key={i}>{s.slice(2,-2)}</strong> : s);
+  return text.replace(/^\*\s+/gm, "• ").split(/(\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g).map((s,i) =>
+    i % 2 === 0 ? s : s.startsWith("**") ? <strong key={i}>{s.slice(2,-2)}</strong>
+      : <i key={i}>{s.slice(1,-1)}</i>);
 }
 function previewOf(message?: Message) {
   const last = message?.tool_calls?.findLast(c => c.isError === false &&
@@ -141,7 +162,8 @@ export function Chat({ g }: { g: Genie }) {
               <strong>Genie</strong>
               {m.tool_calls?.map(t => <Tool key={t.id} entry={t}/>)}
               {m.content ? <div className={"reply " + (m.failed ? "danger" : "")}>{richText(m.content)}</div>
-                : <span className="thinking"><LoaderCircle size={15} className="animate-spin"/>Working on it…</span>}
+                : <span className="thinking" role="status"><LoaderCircle size={15} className="animate-spin"/>
+                  {progress[m.tool_calls?.at(-1)?.name ?? ""] ?? "Reading your request…"}</span>}
               {p && <Approval g={g} preview={p} current={m === last && !m.failed}/>}
               {m === last && again && <Approval g={g} preview={again} current again/>}
             </div>

@@ -52,6 +52,28 @@ async function call(client: Client, name: string, args: Data): Promise<Data> {
     (key, value) => key === "untrusted_description" ? undefined : value));
 }
 
+// Keep the original MCP payload in the user trace. Later model steps only need
+// decision fields, not coordinates, travel breakdowns or repeated restaurant metadata.
+function catalogForModel(name: string, result: Data): Data {
+  if (name === "search_restaurants") {
+    const { city, total_matches, restaurants } = result as z.infer<typeof schema.searchOutput>;
+    return { city, total_matches, restaurants: restaurants.map(r => ({
+      id: r.id, name: r.name, cuisine: r.cuisine, rating: r.rating, is_open: r.is_open,
+      matching_safe_dish_count: r.matching_safe_dish_count,
+      sample_safe_dishes: r.sample_safe_dishes.map(d => ({
+        id: d.id, name: d.name, price: d.price, veg_type: d.veg_type, jain_friendly: d.jain_friendly,
+        allergens: d.allergens, spice_level: d.spice_level, eta_minutes: d.eta_minutes, rating: d.rating,
+      })),
+    })) };
+  }
+  if (name === "get_menu") {
+    const { restaurant, dishes } = result as z.infer<typeof schema.menuOutput>;
+    return { restaurant: { id: restaurant.id, name: restaurant.name, city: restaurant.city, is_open: restaurant.is_open },
+      dishes: dishes.map(({ restaurant_id, prep_minutes, estimated_eta_minutes, ...dish }) => dish) };
+  }
+  return result;
+}
+
 function makeBridge(client: Client, descriptions: Map<string, string | undefined>,
   user: User, initial: z.infer<typeof schema.cartOutput>, turn: Turn) {
   const { approval, message, emit } = turn;
@@ -69,7 +91,19 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
     ? (approval.hindi ? "Kya pasand hai, teekha ya halka?" : "Would you prefer something spicy or mild?")
     : orphan ? (approval.hindi ? "Kis dish ki quantity do karun?" : "Which dish would you like two of?") : undefined;
   const stop = /\b(?:mat karo|mat karna|ruko|nahi+ karna)\b|^(?:nahi+|mat)[.!?]*$/i.test(message);
-  const requestedName = /\bfrom\s+([\p{L} '&-]+\s+\d+)\b/iu.exec(message)?.[1]?.toLowerCase();
+  const requestedName = /\bfrom\s+([\p{L} '&-]+\s+\d+)\b/iu.exec(message)?.[1];
+
+  function emptySearchReply() {
+    const avoided = [...new Set([...user.allergens, ...constraints?.allergens ?? []])]
+      .map(a => a.replaceAll("_", " ")).join(", ");
+    const target = requestedName ? " “" + requestedName + "”" : "";
+    if (approval.hindi) {
+      return `${target.trim() || "Is request"} ke liye koi match nahi mila.` +
+        (avoided ? ` Main ${avoided} se bachne ka dhyan rakhunga.` : "") + " Ab kis dish ke liye dekhun?";
+    }
+    return `I found no matches${target ? " for" + target : ""} with those filters.` +
+      (avoided ? ` I’ll keep avoiding ${avoided}.` : "") + " Which other dish would you like me to check?";
+  }
 
   function guard(name: string, args: Data) {
     if (name === "place_order") {
@@ -90,7 +124,7 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
       if (requestedName && !calls.some(c => {
         const restaurants = c.result.restaurants;
         return c.name === "search_restaurants" && c.result.city === user.city &&
-          Array.isArray(restaurants) && restaurants.some(r => r.name.toLowerCase() === requestedName);
+          Array.isArray(restaurants) && restaurants.some(r => r.name.toLowerCase() === requestedName.toLowerCase());
       })) return failure("CLARIFICATION_REQUIRED", "Find the exact local restaurant or ask which one to use.");
     }
     if (constraints && name === "add_to_cart" && args.mode !== "remove" && args.quantity !== 0) {
@@ -160,7 +194,7 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
       cart = schema.cartOutput.parse(await call(client, "view_cart", {}));
     }
     if (name === "add_to_cart" || name === "place_order") emit("cart_updated", { cart });
-    return result;
+    return catalogForModel(name, result);
   }
 
   function define<S extends z.ZodObject>(name: string, inputSchema: S) {
@@ -181,7 +215,7 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
     cancel_order: define("cancel_order", schema.cancelInput),
   };
   return {
-    tools, calls, invalid, clarification, get cart() { return cart; }, get order() { return order; },
+    tools, calls, invalid, clarification, emptySearchReply, get cart() { return cart; }, get order() { return order; },
     async ensurePreview() {
       const last = calls.findLast(c => c.name === "preview_order" ||
         (!c.isError && ["place_order", "add_to_cart"].includes(c.name)));

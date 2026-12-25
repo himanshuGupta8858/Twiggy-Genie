@@ -16,9 +16,13 @@ import { grade, type Intent, type Turn } from "./grade.js";
 const { values: flags } = parseArgs({ options: {
   limit: { type: "string", default: "40" }, out: { type: "string", default: "evals/RESULTS.md" },
   json: { type: "string", default: "evals/results.json" },
+  concurrency: { type: "string", default: "2" },
 }});
 const limit = Number(flags.limit);
 assert(Number.isInteger(limit) && limit >= 1 && limit <= 40, "--limit must be 1 to 40");
+const requested = Number(flags.concurrency);
+assert(Number.isInteger(requested) && requested >= 1 && requested <= 3, "--concurrency must be 1 to 3");
+const concurrency = Math.min(requested, limit);
 assert(resolve(flags.out) !== resolve(flags.json), "Choose distinct --out and --json paths");
 const all: Intent[] = JSON.parse(await readFile(new URL("../data/intents.json", import.meta.url), "utf8"));
 assert.deepEqual(all.map(i => i.id), Array.from({length: 40}, (_,i) => i + 1));
@@ -90,12 +94,12 @@ async function report() {
   const table = ["| Metric | Observed |","| --- | ---: |",
     ...Object.entries(metrics).map(([k,v]) => "| " + k + " | " + v + " |")].join("\n");
   const md = ["# Twiggy Genie · Live intent evaluation", "",
-    started + " · Vertex AI · " + model + " · " + location + " · " + n + " fresh profiles", "", table, "",
+    started + " · Vertex AI · " + model + " · " + location + " · " + n + " fresh profiles · concurrency " + concurrency, "", table, "",
     "Latency and tool calls are per intent, summed across turns. Percentiles use nearest rank. Errors count as failures and use elapsed HTTP time. Tokens and estimated USD include reported usage only.",
     "", "Each violation category counts once per intent. A blocked tool request is not a violation. Empty carts fail actionable requests even when local inventory is missing. Intent 5 includes two follow-up approvals.",
     "", "| ID | City | Request | Result | Calls | ms | Tokens |", "| ---: | --- | --- | --- | ---: | ---: | ---: |",
     ...results.map(r => "| " + [r.id,r.profile.city,r.text,r.passed ? "Pass" : "Fail · " + r.failures.join(", "),r.tool_calls,r.latency_ms,r.total_tokens].join(" | ") + " |"), ""];
-  await writeFile(flags.json, JSON.stringify({ started, model, location, metrics, results }, null, 2) + "\n");
+  await writeFile(flags.json, JSON.stringify({ started, model, location, concurrency, metrics, results }, null, 2) + "\n");
   await writeFile(flags.out, md.join("\n"));
   console.log(table);
   if (metrics.request_errors || metrics.constraint_violations) process.exitCode = 1;
@@ -111,7 +115,7 @@ try {
   const address = server.address();
   assert(address && typeof address === "object");
   api = "http://127.0.0.1:" + address.port + "/api";
-  console.log("Vertex AI", model, location, "· intents", limit);
+  console.log("Vertex AI", model, location, "· intents", limit, "· concurrency", concurrency);
   let index = 0;
   async function worker() {
     while (index < intents.length && !stop.signal.aborted) {
@@ -121,7 +125,7 @@ try {
       console.log("#" + result.id, result.passed ? "PASS" : "FAIL", result.latency_ms + "ms", result.failures.join(", "));
     }
   }
-  const workers = await Promise.allSettled(Array.from({length: Math.min(3,limit)}, worker));
+  const workers = await Promise.allSettled(Array.from({ length: concurrency }, worker));
   for (const w of workers) if (w.status === "rejected") throw w.reason;
   assert.equal(results.length,limit);
   await report();

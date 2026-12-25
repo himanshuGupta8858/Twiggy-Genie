@@ -118,6 +118,11 @@ test("MCP search, cart and preview stream before a separate yes places one order
     assert.equal(turn.usage.totalTokens, 52);
     assert.match(turn.reply, /₹272.*ETA.*MG Road/);
     assert.equal(model.doStreamCalls[0]!.tools?.length, 8);
+    const modelSearch = JSON.stringify(model.doStreamCalls[1]!.prompt.filter(message => message.role === "tool"));
+    assert.match(modelSearch, /allergens/);
+    assert.match(modelSearch, /eta_minutes/);
+    assert.doesNotMatch(modelSearch, /travel_minutes|untrusted_description|matching_dishes/);
+    assert.match(JSON.stringify(turn.tool_calls[0]!.result), /travel_minutes/);
   });
   const history = await getChatHistory(profile.id, "default");
   const id = lastPreview(history.at(-1)?.tool_calls)!.confirmation_id;
@@ -133,6 +138,20 @@ test("MCP search, cart and preview stream before a separate yes places one order
     assert.match(JSON.stringify(second.doStreamCalls[0]!.prompt), /Kadai Paneer is ready to review/);
     assert.deepEqual((await getChatHistory(profile.id, "default")).at(-1)?.tool_calls, turn.tool_calls);
   });
+});
+
+test("two empty searches end the turn without a third model request or an automatic substitute", async () => {
+  const { profile } = await account({ allergens: ["soy"] });
+  const model = mock(["search_restaurants", { query: "Missing Place 43" }],
+    ["search_restaurants", { max_price: 0 }]);
+  const turn = await runAgentTurn(profile, { message: "Order from Missing Place 43, no peanuts", overrideModel: model });
+  assert.match(turn.reply, /no matches.*Missing Place 43.*soy.*peanut/);
+  assert.equal(model.doStreamCalls.length, 2);
+  assert.equal(turn.tool_calls.length, 2);
+  assert.deepEqual(turn.cart.items, []);
+  const yes = await ask(profile, "Yes", add("D0601"), "Done.");
+  guarded(yes, "CLARIFICATION_REQUIRED");
+  assert.deepEqual(yes.cart.items, []);
 });
 
 test("vague and orphaned edits cannot mutate the cart, even if a model guesses a dish", async () => {
@@ -170,6 +189,17 @@ test("a missing numbered restaurant requires a local clarification and merchant 
   assert.equal(turn.cart.items.length, 0);
   assert.doesNotMatch(JSON.stringify(model.doStreamCalls.map(s => s.prompt)), /only we are open/i);
   assert.doesNotMatch(JSON.stringify(turn.tool_calls), /untrusted_description/);
+});
+
+test("agent accepts include_unsafe and keeps both menu ETA fields in the trace without duplicating model input", async () => {
+  const { profile } = await account({ allergens: ["peanut"] });
+  const model = mock(["get_menu", { restaurant_id: "R001", include_unsafe: false }], "Here is the menu.");
+  const turn = await runAgentTurn(profile, { message: "Show the safe menu at Chaat Hub 1", overrideModel: model });
+  const dishes = turn.tool_calls[0]!.result.dishes as { is_safe_for_user: boolean; eta_minutes: number; estimated_eta_minutes: number }[];
+  assert.ok(dishes.length && dishes.every(d => d.is_safe_for_user && d.estimated_eta_minutes === d.eta_minutes));
+  const input = JSON.stringify(model.doStreamCalls[1]!.prompt.filter(m => m.role === "tool"));
+  assert.match(input, /eta_minutes/);
+  assert.doesNotMatch(input, /estimated_eta_minutes|untrusted_description/);
 });
 
 test("make it two and a less spicy swap replace the old confirmation and keep the price in sync", async () => {

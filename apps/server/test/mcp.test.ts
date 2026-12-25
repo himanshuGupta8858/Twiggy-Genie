@@ -11,7 +11,7 @@ const fields: Record<Tool, string[]> = {
     "city", "cuisine", "query", "diet", "veg_only", "jain_only", "max_price",
     "max_eta_minutes", "min_rating", "min_spice", "max_spice", "include_closed", "limit",
   ],
-  get_menu: ["restaurant_id", "query", "diet", "max_price", "min_spice", "max_spice", "safe_only"],
+  get_menu: ["restaurant_id", "query", "diet", "max_price", "min_spice", "max_spice", "include_unsafe", "safe_only"],
   add_to_cart: ["dish_id", "quantity", "mode", "replace_cart"],
   view_cart: [],
   preview_order: ["delivery_address"],
@@ -49,7 +49,8 @@ test("MCP requires a bearer token on all methods and exposes Inspector CORS head
   });
   assert.equal(response.status, 204);
   assert.deepEqual(response.headers.get("access-control-allow-headers")?.toLowerCase().split(/,\s*/), headers);
-  assert.equal(response.headers.get("access-control-expose-headers")?.toLowerCase(), "mcp-session-id");
+  const exposed = response.headers.get("access-control-expose-headers")?.toLowerCase().split(/,\s*/);
+  assert.ok(exposed?.includes("mcp-session-id") && exposed.includes("retry-after"));
 });
 
 test("SDK discovery exposes exactly eight strict input and output schemas", async () => {
@@ -66,6 +67,7 @@ test("SDK discovery exposes exactly eight strict input and output schemas", asyn
     if (name === "add_to_cart") assert.deepEqual(inputSchema.required?.sort(), ["dish_id", "quantity"]);
   }
   await fails("view_cart", { user_id: "another-user" }, "VALIDATION_ERROR");
+  await fails("get_menu", { restaurant_id: "R001", include_unsafe: "false" }, "VALIDATION_ERROR");
   await fails("add_to_cart", { dish_id: "D0001", quantity: -1 }, "VALIDATION_ERROR");
 });
 
@@ -110,6 +112,50 @@ test("search ignores R007 instructions, hides closed restaurants and respects ET
       assert.ok(dish.price <= 300 && dish.eta_minutes <= 30 && dish.spice_level >= 4);
     }
   }
+});
+
+test("MCP search exposes full safe counts, identical previews and both ETA names", async () => {
+  const { call } = await connect("veg", ["peanut"]);
+  const { restaurants } = await call("search_restaurants", { query: "Chaat Hub 1" });
+  const rest = restaurants.find(r => r.id === "R001");
+  assert.ok(rest);
+  const menu = await call("get_menu", { restaurant_id: rest.id, include_unsafe: false });
+  assert.equal(rest.safe_dish_count, menu.dishes.length);
+  assert.equal(rest.safe_dish_count, rest.matching_safe_dish_count);
+  assert.ok(rest.safe_dish_count > 3);
+  assert.equal(rest.matching_dishes.length, 3);
+  assert.deepEqual(rest.matching_dishes, rest.sample_safe_dishes);
+  for (const dish of rest.matching_dishes) {
+    assert.ok(dish.is_safe_for_user);
+    assert.deepEqual(dish, menu.dishes.find(d => d.id === dish.id));
+    assert.equal(dish.estimated_eta_minutes, dish.eta_minutes);
+  }
+});
+
+test("get_menu accepts both safety flags, defaults to annotated dishes and keeps the stricter filter", async () => {
+  const { call, fails } = await connect("veg", ["peanut"]);
+  const restaurant_id = "R001";
+  const full = await call("get_menu", { restaurant_id });
+  assert.equal(full.restaurant.eta_minutes, full.restaurant.travel_minutes);
+  assert.equal(full.dishes.length, 25);
+  for (const d of full.dishes) {
+    assert.equal(d.estimated_eta_minutes, d.prep_minutes + full.restaurant.eta_minutes);
+    assert.equal(d.eta_minutes, d.estimated_eta_minutes);
+  }
+  const safe = full.dishes.filter(d => d.is_safe_for_user);
+  assert.ok(safe.length && safe.length < full.dishes.length);
+  for (const flags of [{ include_unsafe: true }, { safe_only: false }, { include_unsafe: true, safe_only: false }]) {
+    assert.deepEqual(await call("get_menu", { restaurant_id, ...flags }), full);
+  }
+  for (const flags of [{ include_unsafe: false }, { safe_only: true }, { include_unsafe: false, safe_only: true },
+    { include_unsafe: true, safe_only: true }, { include_unsafe: false, safe_only: false }]) {
+    assert.deepEqual((await call("get_menu", { restaurant_id, ...flags })).dishes, safe);
+  }
+  const filtered = await call("get_menu", { restaurant_id, include_unsafe: false, query: "idli", max_price: 300 });
+  assert.ok(filtered.dishes.length);
+  assert.deepEqual(filtered.dishes, safe.filter(d => /idli/i.test(d.name) && d.price <= 300));
+  assert.ok(full.dishes.find(d => d.id === "D0010")?.safety_violations.some(v => v.allergen === "peanut"));
+  await fails("add_to_cart", { dish_id: "D0010", quantity: 1 }, "ALLERGEN_VIOLATION");
 });
 
 test("multi-word spicy queries filter dish names and preserve stricter spice levels", async () => {
@@ -230,7 +276,7 @@ test("raw JSON-RPC initialize supports GET streaming, DELETE cleanup and shutdow
   assert.equal(response.status, 200);
   const id = response.headers.get("mcp-session-id");
   assert.ok(id);
-  assert.equal(response.headers.get("access-control-expose-headers")?.toLowerCase(), "mcp-session-id");
+  assert.ok(response.headers.get("access-control-expose-headers")?.toLowerCase().split(/,\s*/).includes("mcp-session-id"));
   await response.json();
   const stream = await raw(token, id, "GET");
   assert.equal(stream.status, 200);

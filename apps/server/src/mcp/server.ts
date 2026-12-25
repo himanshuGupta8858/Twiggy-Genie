@@ -29,6 +29,11 @@ async function run(work: () => Promise<Record<string, unknown>>): Promise<CallTo
   }
 }
 
+// Project the same catalog values onto both MCP contracts without changing REST responses.
+function withDishEta<T extends { eta_minutes: number }>(dish: T) {
+  return { ...dish, estimated_eta_minutes: dish.eta_minutes };
+}
+
 export function createUserMcpServer(user: User) {
   const server = new McpServer({ name: "twiggy-genie", version: "0.1.0" });
 
@@ -48,15 +53,27 @@ export function createUserMcpServer(user: User) {
     const restaurants = await searchRestaurants(profile, args);
     return {
       city: args.city ?? profile.city, user_diet: profile.diet, user_allergens: profile.allergens,
-      total_matches: restaurants.length, restaurants,
+      total_matches: restaurants.length,
+      restaurants: restaurants.map(r => {
+        const sample = r.sample_safe_dishes.map(withDishEta);
+        return { ...r, safe_dish_count: r.matching_safe_dish_count,
+          matching_dishes: sample, sample_safe_dishes: sample };
+      }),
     };
   }));
 
   server.registerTool("get_menu", {
-    description: "Read a menu with travel time, dish safety and violations. Use safe_only to hide unsafe dishes.",
+    description: "Read a menu with ETAs and safety flags. Set include_unsafe=false or safe_only=true to hide unsafe dishes.",
     inputSchema: schema.menuInput, outputSchema: schema.menuOutput,
-  }, ({ restaurant_id, ...filters }) => run(async () =>
-    getRestaurantMenu(await currentProfile(), restaurant_id, filters)));
+  }, ({ restaurant_id, include_unsafe, safe_only, ...filters }) => run(async () => {
+    const { restaurant, dishes } = await getRestaurantMenu(await currentProfile(), restaurant_id, {
+      ...filters, safe_only: safe_only === true || include_unsafe === false,
+    });
+    return {
+      restaurant: { ...restaurant, eta_minutes: restaurant.travel_minutes },
+      dishes: dishes.map(withDishEta),
+    };
+  }));
 
   server.registerTool("add_to_cart", {
     description: "Add, set the quantity of, or remove a dish. Switch restaurants only with explicit replace_cart approval.",

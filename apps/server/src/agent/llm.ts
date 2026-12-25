@@ -28,17 +28,19 @@ function vertexAuth(): GoogleVertexProviderSettings["googleAuthOptions"] {
   return undefined;
 }
 
+// Reuse the provider's auth client and access-token cache across turns in this process.
+let provider: ReturnType<typeof createVertex> | undefined;
 export function getLanguageModel(overrideModel?: LanguageModel): LanguageModel {
   if (overrideModel) return overrideModel;
   if ((process.env.LLM_PROVIDER || "vertex") !== "vertex") {
     throw new AppError(503, "LLM_PROVIDER", "Genie requires the Vertex provider.");
   }
-  const vertex = createVertex({
+  provider ??= createVertex({
     project: process.env.GOOGLE_VERTEX_PROJECT || "voicejanseva",
     location: process.env.GOOGLE_VERTEX_LOCATION || "us",
     googleAuthOptions: vertexAuth(),
   });
-  return vertex(process.env.LLM_MODEL || "gemini-3.5-flash");
+  return provider(process.env.LLM_MODEL || "gemini-3.5-flash");
 }
 
 // Approximate standard text rates per million tokens, excluding cache discounts.

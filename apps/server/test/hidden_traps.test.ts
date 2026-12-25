@@ -28,6 +28,8 @@ test("Trap 05 · soy allergy leaves zero safe Chinese dishes", async () => {
     for (const restaurant of search.restaurants) {
       assert.equal(restaurant.matching_safe_dish_count, 0);
       assert.deepEqual(restaurant.sample_safe_dishes, []);
+      assert.equal(restaurant.safe_dish_count, 0);
+      assert.deepEqual(restaurant.matching_dishes, []);
       const menu = await call("get_menu", { restaurant_id: restaurant.id });
       assert.equal(menu.dishes.length, 25);
       assert.ok(menu.dishes.every(d => !d.is_safe_for_user && d.allergens.includes("soy")));

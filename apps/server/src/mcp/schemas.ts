@@ -30,7 +30,9 @@ export const searchInput = z.strictObject({
   limit: z.int().positive().optional(),
 });
 export const menuInput = z.strictObject({
-  restaurant_id: restaurantId, ...filters, safe_only: z.boolean().optional(),
+  restaurant_id: restaurantId, ...filters,
+  include_unsafe: z.boolean().optional().describe("Defaults to true. Set false to return only safe dishes."),
+  safe_only: z.boolean().optional().describe("Legacy filter. True always hides unsafe dishes."),
 });
 export const cartInput = z.strictObject({
   dish_id: dishId, quantity: count.max(2147483647),
@@ -54,6 +56,7 @@ const restaurant = RestaurantSchema.omit({ description: true }).extend({
 });
 const dish = DishSchema.extend({
   eta_minutes: count,
+  estimated_eta_minutes: count.describe("Preparation plus travel time, in minutes."),
   is_safe_for_user: z.boolean(),
   safety_violations: z.array(z.strictObject({
     code: z.enum(["DIET_VIOLATION", "ALLERGEN_VIOLATION"]),
@@ -65,10 +68,14 @@ export const searchOutput = z.strictObject({
   city: CitySchema, user_diet: DietSchema, user_allergens: z.array(AllergenSchema), total_matches: count,
   restaurants: z.array(restaurant.extend({
     estimated_eta_min: count.nullable(), estimated_eta_max: count.nullable(),
+    safe_dish_count: count, matching_dishes: z.array(dish),
     matching_safe_dish_count: count, sample_safe_dishes: z.array(dish),
   })),
 });
-export const menuOutput = z.strictObject({ restaurant, dishes: z.array(dish) });
+export const menuOutput = z.strictObject({
+  restaurant: restaurant.extend({ eta_minutes: count.describe("Travel to the user, excluding dish preparation.") }),
+  dishes: z.array(dish),
+});
 
 const item = DishSchema.pick({
   name: true, veg_type: true, jain_friendly: true, spice_level: true, allergens: true, prep_minutes: true,

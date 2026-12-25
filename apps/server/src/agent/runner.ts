@@ -1,4 +1,4 @@
-import { APICallError, isStepCount, streamText, type LanguageModel, type ModelMessage } from "ai";
+import { APICallError, RetryError, isStepCount, streamText, type LanguageModel, type ModelMessage } from "ai";
 import { AppError } from "../errors.js";
 import type { User } from "../services/auth.js";
 import { approvalFor, lastPreview, previewSummary } from "./approval.js";
@@ -15,21 +15,32 @@ export type AgentOptions = {
   overrideModel?: LanguageModel;
   onEvent?: Emit;
   onModelText?: (text: string) => void;
+  onUsage?: (totalTokens: number) => void;
+  requestId?: string;
+  maxOutputTokens?: number;
   signal?: AbortSignal;
 };
 
 // Do not expose SDK requests, HTTP headers or provider error bodies to the client.
-function modelError(error: unknown) {
-  const status = APICallError.isInstance(error) ? error.statusCode : undefined;
-  const reason = error instanceof Error ? error.message : "";
-  const category = /invalid_grant|invalid jwt|credentials|private key|ENOENT/i.test(reason) ? "credentials"
+export function modelFailure(error: unknown, signal?: AbortSignal) {
+  const retry = RetryError.isInstance(error) ? error : undefined;
+  const cause = retry?.lastError ?? error;
+  const status = APICallError.isInstance(cause) ? cause.statusCode : undefined;
+  const reason = cause instanceof Error ? cause.message : "";
+  const category = signal?.aborted ? (signal.reason?.name === "TimeoutError" ? "timeout" : "aborted")
+    : status === 429 ? "quota"
+    : status === 401 ? "credentials"
+    : status === 403 ? "permission denied"
+    : status === 404 ? "resource unavailable"
+    : status === 408 || status === 504 ? "timeout"
+    : status && status >= 500 ? "upstream unavailable"
+    : /invalid_grant|invalid jwt|credentials|private key|ENOENT/i.test(reason) ? "credentials"
     : /not found|does not have access/i.test(reason) ? "resource unavailable"
     : /permission denied|forbidden/i.test(reason) ? "permission denied"
     : /fetch failed|ENOTFOUND|ECONN|ETIMEDOUT/i.test(reason) ? "connection"
     : /quota|resource exhausted/i.test(reason) ? "quota"
     : /abort/i.test(reason) ? "aborted" : "provider error";
-  return new AppError(502, "LLM_ERROR", "The language model could not complete this turn.",
-    { upstream_status: status, category });
+  return { upstream_status: status, category, attempts: retry?.errors.length ?? 1 };
 }
 
 export async function runAgentTurn(user: User, options: AgentOptions) {
@@ -59,16 +70,15 @@ export async function runAgentTurn(user: User, options: AgentOptions) {
       reply += delta;
       emit("text_delta", { delta });
     }
+    // Two empty searches can be explained directly, without another provider round trip.
+    const noMatches = () => bridge.calls.length >= 2 && bridge.calls.every(c =>
+      c.name === "search_restaurants" && !c.isError && c.result.total_matches === 0);
     const stream = streamText({
       model, instructions: systemPrompt(user, bridge.cart, preferences, approval), messages,
-      tools: bridge.tools, stopWhen: isStepCount(12), toolCallConcurrency: 1, maxRetries: 0,
-      // After repeated fruitless catalog lookups, reserve a text-only step to explain the gap.
-      prepareStep: () => {
-        const reads = bridge.calls;
-        if (reads.length >= 5 && reads.every(c => ["search_restaurants", "get_menu"].includes(c.name)) &&
-            reads.filter(c => c.result.total_matches === 0).length >= 2) return { toolChoice: "none" };
-        return {};
-      },
+      maxOutputTokens: options.maxOutputTokens ?? 2048,
+      providerOptions: modelId === "gemini-3.5-flash"
+        ? { googleVertex: { thinkingConfig: { thinkingLevel: "minimal" } } } : undefined,
+      tools: bridge.tools, stopWhen: [isStepCount(12), noMatches], toolCallConcurrency: 1, maxRetries: 1,
       abortSignal: options.signal, onError: () => {}, // Handle errors through fullStream only.
     });
     try {
@@ -88,12 +98,17 @@ export async function runAgentTurn(user: User, options: AgentOptions) {
           usage.totalTokens += part.usage.totalTokens ??
             (part.usage.inputTokens ?? 0) + (part.usage.outputTokens ?? 0);
           usage.estimatedCostUsd += estimateCostUsd(modelId, part.usage);
+          options.onUsage?.(usage.totalTokens);
         }
       }
     } catch (error) {
       // Keep a receipt of any committed action even if the provider fails in the next step.
-      if (!bridge.calls.some(c => !c.isError &&
-        ["place_order", "cancel_order", "add_to_cart", "preview_order"].includes(c.name))) throw modelError(error);
+      const committed = bridge.calls.some(c => !c.isError &&
+        ["place_order", "cancel_order", "add_to_cart", "preview_order"].includes(c.name));
+      const details = { ...modelFailure(error, options.signal), request_id: options.requestId };
+      console.warn(JSON.stringify({ event: "chat_model_failure", ...details,
+        elapsed_ms: Math.round(performance.now() - start), tool_calls: bridge.calls.length, committed }));
+      if (!committed) throw new AppError(502, "LLM_ERROR", "The language model could not complete this turn.", details);
       write(approval.hindi ? "\nConnection toot gaya. Yeh aapke order ki latest details hain.\n"
         : "\nI lost the model connection. Here is the latest checkout information.\n");
     }
@@ -104,6 +119,8 @@ export async function runAgentTurn(user: User, options: AgentOptions) {
       write(approval.question);
     } else if (bridge.clarification) {
       write(bridge.clarification);
+    } else if (noMatches()) {
+      write((reply.trim() ? "\n\n" : "") + bridge.emptySearchReply());
     } else if (preview) {
       const normalized = reply.replaceAll(",", "");
       const complete = normalized.includes(`₹${preview.total}`) && reply.includes(preview.delivery_address) &&

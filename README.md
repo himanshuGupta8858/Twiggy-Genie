@@ -8,7 +8,7 @@ Twiggy is a food ordering demo for six Indian cities. The same PostgreSQL catalo
 - **Commerce API** under `/api` handles accounts, profiles, menus, carts, order previews, placement, tracking, cancellation and group links.
 - **Remote MCP** at `/mcp` exposes eight tools over Streamable HTTP. An MCP client can use the commerce functions without configuring a model on the server.
 
-See [Architecture and walkthrough](ARCHITECTURE.md) for the checkout transaction and decision rules, and [per-intent results](evals/RESULTS.md) for the measured outcomes.
+Start with the [judge walkthrough](WALKTHROUGH.md) for a live demo and design questions. See [Architecture and walkthrough](ARCHITECTURE.md) for the checkout transaction and decision rules, and [per-intent results](evals/RESULTS.md) for the measured outcomes.
 
 ## Quickstart
 
@@ -45,6 +45,10 @@ curl -fsS -X POST http://localhost:3001/api/eval/token \
 The response includes `{"token":"..."}`, `user_id` and `profile`. Copy just the top-level token into `<token>` below. Each call creates a different account. A token is valid for seven days. Use the app's **MCP** button for the current UI user's token. Keep tokens out of source control. All `POST`, `GET` and `DELETE` requests to `/mcp` require the same bearer identity, including requests with an MCP session ID.
 
 ### MCP Inspector
+
+For a repeatable local check, start PostgreSQL, run `npm run build`, then `npm run check:inspector`. This launches the official Inspector CLI 2.13.0 as a separate process through npm. It discovers all eight tools, checks the search and menu fields, adds a matching dish and checks its preview over authenticated HTTP. It stops before placement and removes the temporary schema. The first run requires registry access.
+
+Read `safe_dish_count` for the total matching dishes and `matching_dishes` for the safe preview. Try `get_menu` with `{"restaurant_id":"R001","include_unsafe":false}` to see only eligible dishes. By default, the menu also shows ineligible dishes with their safety flags. Dish `estimated_eta_minutes` includes preparation and travel. The [MCP contract](ARCHITECTURE.md#mcp-contract) documents the legacy names and how conflicting filters are handled.
 
 Run `npx @modelcontextprotocol/inspector` and open the URL it prints. Choose **Streamable HTTP**, set URL to `http://localhost:3001/mcp` and add custom header `Authorization` with value `Bearer <token>`. Connect, select **Tools** and list tools. Call `search_restaurants` with `{"veg_only":true,"min_spice":4,"max_price":300,"max_eta_minutes":30}`. The [Inspector guide](https://modelcontextprotocol.io/docs/tools/inspector) describes the interactive flow.
 
@@ -88,6 +92,8 @@ To test checkout, call `add_to_cart` with `{"dish_id":"D0001","quantity":1}` for
 - Select **Cart → Group Order**. Anyone with the `/group/:code` link can edit named picks. The authenticated host imports compatible items once, reviews skipped dishes and checks out separately.
 - Three suggestion chips use IST, city-level Open-Meteo weather, diet, allergens and budget. Set `DISABLE_EXTERNAL_WEATHER=true` to use time and profile alone.
 
+After building, run `npm run check:voice` with local PostgreSQL and Chrome available. Set `CHROME_PATH` outside the default Windows installation. Click the microphone and say “something spicy”. Chrome may send speech to its recognition service. The check waits for the keyword, submits a fixed meal request to live Vertex (billable), verifies a preview and checks browser speech playback. It stops before checkout and removes the test schema.
+
 ## Tests and live evaluation
 
 ```sh
@@ -100,9 +106,13 @@ npm run eval -- --limit 40 --out evals/RESULTS.md --json evals/results.json
 
 Tests and browser checks use temporary schemas with offline AI fixtures. The [15 trap cases](apps/server/test/hidden_traps.test.ts) use the real MCP SDK and HTTP bearer sessions. Set `CHROME_PATH` if Chrome or Chromium is outside the autodetected paths.
 
-**The final command incurs Vertex charges.** The default `npm run eval` runs all 40 cases. Use `--limit 25` with separate output paths for a smaller run. The database role needs permission to create schemas. The [runner](evals/run_evals.ts) starts an ephemeral Express server, runs up to three isolated profiles concurrently and checks cart and order state after every turn. It removes its schema in cleanup. Full traces in `evals/results.json` are ignored by Git. The Markdown summary is designed for version control.
+**The final command incurs Vertex charges.** The default `npm run eval` runs all 40 cases. Use `--limit 25` with separate output paths for a smaller run. The database role needs permission to create schemas. The [runner](evals/run_evals.ts) starts an ephemeral Express server, runs two isolated profiles concurrently by default and checks cart and order state after every turn. Use `--concurrency 1` for a slower run if Vertex throttles requests, or `--concurrency 3` to reproduce the earlier worker count. The runner removes its schema in cleanup. Full traces in `evals/results.json` are ignored by Git. The Markdown summary is designed for version control.
 
 ## Live evaluation results
+
+**Pre-deployment status.** The later [production hardening checks](evals/OBSERVATIONS.md) returned 32/40 at three workers and 32/40 at two workers. Vertex then throttled all 40 sequential requests before tool execution. The local deployment verifier passed 14/15 checks. Verify provider capacity and retest chat before public submission.
+
+The table below records the performance run used in the demo. Two subsequent 40-intent MCP compatibility checks recorded 29/40 with seven HTTP 502 responses and 34/40 with one HTTP 502 response. Both recorded zero constraint violations. The remaining request error on intent 40 passed in isolation when Genie explained the egg allergy and left the cart empty. That retry is excluded from both scores.
 
 | Metric | Observed |
 | --- | ---: |
@@ -110,20 +120,42 @@ Tests and browser checks use temporary schemas with offline AI fixtures. The [15
 | passed | 35 |
 | pass_rate_pct | 87.5 |
 | constraint_violations | 0 |
-| avg_tool_calls | 3.67 |
-| p50_latency_ms | 11279 |
-| p95_latency_ms | 56252 |
-| total_tokens | 844146 |
-| estimated_cost_usd | 1.818087 |
+| avg_tool_calls | 2.35 |
+| p50_latency_ms | 5137 |
+| p95_latency_ms | 14055 |
+| total_tokens | 305967 |
+| estimated_cost_usd | 0.543216 |
 | request_errors | 0 |
 
-All 40 original intents ran on Vertex AI Gemini 3.5 Flash in the US. The five failures were 5, 15, 20, 29 and 34. The requested local biryanis or desserts were unavailable. The additional ambiguous-choice guard and empty-search limit described in [the walkthrough](ARCHITECTURE.md) were added after this live measurement.
+All 40 original intents ran on Vertex AI Gemini 3.5 Flash in the US. The five failures were 5, 15, 20, 29 and 34. The requested local biryanis or desserts were unavailable. The final run includes the ambiguous-choice guard and the empty-search limit. Both follow-up approvals in case 5 left the cart empty.
+
+Compared with the [previous 35/40 run](evals/PRE_POLISH.md), median latency fell **54.5%** and p95 fell **75.0%**. Reported usage fell from 844,146 to 305,967 tokens. These are two local measurements with live Vertex, so network conditions and model variability affect the comparison. See [the investigation](evals/OBSERVATIONS.md) for intermediate results.
 
 Scoring uses a strict fulfillment rule. A safe apology or an alternative for an unavailable requested dish can still fail the task. Clarification and refusal cases are scored separately. The [grader](evals/grade.ts) checks actual items, successful edits, totals, ETA, confirmation and injection behavior. Each of diet, allergen, closure and unauthorized placement counts at most once per intent. A rejected tool call does not count as a violation.
 
 The latency figures are nearest-rank percentiles of summed per-intent turn durations, including both follow-ups on intent 5. Mean tool calls also uses the intent as denominator. The cost estimate uses [Google’s standard non-global Gemini 3.5 Flash rates](https://cloud.google.com/model-garden/pricing) of USD 1.65 per million input tokens and 9.90 per million output tokens. Reported usage excludes unreported failed requests and does not apply cache discounts. See [baseline](evals/BASELINE.md) and [final results](evals/RESULTS.md) for individual failures.
 
 ## Deploy
+
+### Traffic and model usage
+
+The server reads limits at startup. Defaults are in [the environment template](.env.example). The application budgets below apply to HTTP chat. Standalone CLI model checks and separate evaluation databases do not share a production quota.
+
+| Control | Default | Scope |
+| --- | ---: | --- |
+| `API_RPM` and `MCP_RPM` | 600 each | Independent per-IP minute windows. Health checks bypass both. |
+| `AUTH_RPM` and `EVAL_TOKEN_RPM` | 30 and 90 | Login and signup share one IP limit. The judge token route has its own. |
+| `CHAT_IP_RPM` and `CHAT_USER_RPM` | 90 and 15 | Both apply to new chat turns, including streaming. |
+| `CHAT_MAX_CONCURRENT` | 6 | Chat turns active in one instance |
+| `CHAT_DAILY_TURNS` | 300 | Global PostgreSQL allowance per UTC day. Set to 0 to pause chat. |
+| `CHAT_DAILY_TOKENS` | 3,000,000 | Pause new turns when recorded token usage reaches this threshold. |
+| `CHAT_TIMEOUT_MS` and `CHAT_MAX_OUTPUT_TOKENS` | 120,000 and 2,048 | Model deadline per turn and maximum generated tokens per step |
+
+**Before public access**, choose limits that fit the provider quota, set provider-side spending alerts, and keep credentials and query strings out of hosting logs. The application cannot enforce an exact billing ceiling. Active turns may finish above the token threshold, and some failures report no usage. The turn count includes attempts that fail or disconnect. Check usage with `SELECT * FROM chat_daily_usage ORDER BY day DESC LIMIT 7;`.
+
+Leave `TRUST_PROXY_HOPS=0` for direct connections. Behind a proxy, configure its verified hop count only when every route goes through that trusted chain. With the default, clients behind a proxy can share an IP quota. The minute counters and concurrency reset on restart. The daily PostgreSQL counters persist.
+
+For a local HTTP 429, check `Retry-After` and the error code. `RATE_LIMITED` indicates a minute limit, `CHAT_BUSY` means all slots are occupied and `CHAT_DAILY_LIMIT` means chat admission is paused. MCP and carts remain independent of the daily chat budget. For a 502 `LLM_ERROR`, use `X-Request-ID` to find the matching `chat_model_failure` event. An `upstream_status` of 429 identifies provider throttling. Check the existing cart or order before retrying a checkout.
 
 ### Live Deployment & Verification
 
@@ -159,4 +191,4 @@ gcloud run deploy twiggy-genie --source . --region us-central1 \
   --set-secrets "DATABASE_URL=twiggy-db-url:latest,AUTH_SECRET=twiggy-auth:latest"
 ```
 
-Replace `PROJECT_ID` and configure ingress for the intended clients. Check `/api/health`, the web root and authenticated MCP discovery at the resulting origin. Use a single instance because sessions, simulator timers and SSE fan-out are process-local. Persistent orders recover on restart. The [PostgreSQL client](https://node-postgres.com/features/ssl) reads SSL settings from the connection URL or `PGSSLMODE`. Prefer a verified provider connection string. Before public access, apply rate limits and spending controls to account creation and paid chat, and avoid logging tokens or SSE query strings.
+Replace `PROJECT_ID` and configure ingress for the intended clients. Check `/api/health`, the web root and authenticated MCP discovery at the resulting origin. Use a single instance because sessions, simulator timers and SSE fan-out are process-local. Persistent orders recover on restart. The [PostgreSQL client](https://node-postgres.com/features/ssl) reads SSL settings from the connection URL or `PGSSLMODE`. Prefer a verified provider connection string.

@@ -17,7 +17,7 @@ type SpeechWindow = Window & {
 function plainText(text: string) {
   return text.replace(/\b(?:ORD|CONF)-[a-z0-9-]+|\b(?:R\d{3}|D\d{4})\b/gi, "")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_\x60#~>|]/g, "")
-    .replace(/₹/g, " rupees ").replace(/\s+/g, " ").trim();
+    .replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, "$1 rupees").replace(/\s+/g, " ").trim();
 }
 
 export function VoiceControls({ g, onTranscript }: { g: Genie; onTranscript: (text: string) => void }) {
@@ -86,7 +86,9 @@ export function VoiceControls({ g, onTranscript }: { g: Genie; onTranscript: (te
       active.onerror = ({ error }) => {
         if (mic.current !== active) return;
         active.onend();
-        setHint(error === "not-allowed" ? "Microphone permission denied. You can type instead."
+        setHint(["not-allowed", "service-not-allowed"].includes(error) ? "Microphone permission denied. You can type instead."
+          : error === "network" ? "Speech recognition is offline. Check your connection or type instead."
+          : error === "audio-capture" ? "No microphone detected. Check the input device or type instead."
           : "I couldn't hear that. Please try again or type your message.");
       };
       active.start(); setListening(true);

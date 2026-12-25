@@ -17,6 +17,8 @@
     "dev:web": "npm run dev -w @twiggy/web",
     "smoke:web": "node scripts/smoke-web.mjs",
     "verify:live": "node scripts/verify-deployed.mjs",
+    "check:inspector": "node scripts/check-inspector.mjs",
+    "check:voice": "node scripts/device-voice.mjs",
     "dev:server": "npm run dev -w @twiggy/server",
     "start": "npm start -w @twiggy/server",
     "build": "npm run build --workspaces",
