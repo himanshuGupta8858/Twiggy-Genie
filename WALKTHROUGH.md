@@ -1,17 +1,17 @@
 # Twiggy Genie · Judge walkthrough
 
-[Watch the 70-second demo](docs/Twiggy-Genie-Demo.mp4) · [Architecture](ARCHITECTURE.md) · [All 40 results](evals/RESULTS.md)
+[Watch the 72-second Render demo](docs/Twiggy-Genie-Live.mp4) · [Architecture](ARCHITECTURE.md) · [Module 13 evaluation](evals/MODULE13.md)
 
-The captioned recording uses local Chrome, real Vertex chat, PostgreSQL and the built web app. The meal and shared cart are two independent sessions with test names. Waits are edited for time. Delivery is simulated. There is no audio track.
+The silent, captioned recording uses two Chrome sessions on the public Render site, real Vertex chat and simulated delivery. Waits are shortened. It was captured just before the Module 13 rollout, so the weather indicator and closing evaluation card show the previous deployment. The [earlier local demo](docs/Twiggy-Genie-Demo.mp4) remains available.
 
 | Time | What to watch |
 | --- | --- |
 | 0:00 | Mira wants a spicy vegetarian meal in Bengaluru within 30 minutes for under ₹300, without peanuts. |
 | 0:14 | MCP checks the catalog. The cart and preview show a ₹272 Mysore Masala Dosa, 18 minutes away. |
 | 0:26 | Mira explicitly approves. Follow the five simulated order milestones in the chat and Orders panel. |
-| 0:40 | A new group link opens in a separate guest browser. Riya adds idli sambar and lemon rice. |
-| 0:51 | The host sees both selections. The import excludes the lemon rice for peanut and keeps the idli. |
-| 1:02 | The results card summarizes the final evaluation and independent MCP check. |
+| 0:42 | A new group link opens in a separate guest browser. Riya adds idli sambar and lemon rice. |
+| 0:53 | The host sees both selections. The import excludes the lemon rice for peanut and keeps the idli. |
+| 1:04 | The results card summarizes the 40-intent Render baseline. |
 
 ## Three-minute live demo
 

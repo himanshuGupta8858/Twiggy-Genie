@@ -2,6 +2,8 @@
 
 **Deployed URL** — [twiggy-genie-2luh.onrender.com](https://twiggy-genie-2luh.onrender.com) · [Remote MCP endpoint](https://twiggy-genie-2luh.onrender.com/mcp)
 
+[Watch the live ordering demo](docs/Twiggy-Genie-Live.mp4) · 72 seconds, captioned · [Follow the walkthrough](WALKTHROUGH.md)
+
 Twiggy is a food ordering demo for six Indian cities. The same PostgreSQL catalog of 120 restaurants and 3,000 dishes powers three interfaces.
 
 - **Genie** streams chat and tool results, shows the current cart and asks for confirmation before checkout. Orders progress through a local delivery simulator. No payment or real food delivery occurs.
