@@ -24,6 +24,7 @@ export type Emit = (
 type Turn = {
   message: string; approval: Approval; emit: Emit; signal?: AbortSignal;
   hasPriorDish: boolean; constraints: SessionConstraints;
+  destination?: { delivery_address: string; restaurant_id: string };
 };
 
 function failure(code: string, message: string) {
@@ -83,6 +84,9 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
       eta_minutes: calculateEtaMinutes(item.prep_minutes, user.lat, user.lng, restaurant.lat, restaurant.lng) });
   }
   let cart = initial;
+  let destination = turn.destination;
+  const useProfile = /\b(?:use|back to|switch to|deliver to)\s+(?:my |the )?(?:saved|default|profile|original) address\b/i.test(message)
+    && !/\b(?:never|don't|do not|not)\b/i.test(message);
   let order: z.infer<typeof schema.orderOutput> | null = null;
   const vague = /^(?:(?:(?:order|get me|i want) )?something nice|(?:bhai )?kuch ac+h+a sa)[.!?]*$/i.test(message);
   const orphan = /^(?:make it (?:two|2)|(?:do|2) kar do)[.!?]*$/i.test(message) && !cart.items.length && !turn.hasPriorDish;
@@ -202,7 +206,8 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
     }
     if (name === "preview_order" && typeof args.delivery_address === "string" && args.delivery_address !== user.address) {
       const index = message.toLowerCase().indexOf(args.delivery_address.toLowerCase());
-      if (index < 0 || /\b(?:never|don't|do not|not)\b/i.test(message.slice(0, index))) {
+      const inherited = destination?.restaurant_id === cart.restaurant_id && destination?.delivery_address === args.delivery_address;
+      if ((index < 0 && !inherited) || (index >= 0 && /\b(?:never|don't|do not|not)\b/i.test(message.slice(0, index)))) {
         return failure("INVALID_ADDRESS", "Use the saved address or one explicitly provided by the user.");
       }
     }
@@ -240,6 +245,14 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
 
   async function execute(id: string, name: string, args: Data) {
     turn.signal?.throwIfAborted();
+    // Normalize before tracing so the actual address sent to MCP is visible.
+    if (name === "preview_order" && destination && destination.restaurant_id === cart.restaurant_id) {
+      if (useProfile) args = { ...args, delivery_address: user.address };
+      else if (!args.delivery_address || (args.delivery_address === user.address &&
+          !message.toLowerCase().includes(user.address.toLowerCase()))) {
+        args = { ...args, delivery_address: destination.delivery_address };
+      }
+    }
     const finish = start(id, name, args);
     let result = guard(name, args) as Data | undefined;
     if (!result) {
@@ -256,6 +269,11 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
       for (const dish of result.dishes as z.infer<typeof schema.menuOutput>["dishes"]) seen.set(dish.id, dish);
     }
     if (name === "add_to_cart" || name === "view_cart") cart = schema.cartOutput.parse(result);
+    if (name === "preview_order") {
+      const preview = schema.previewOutput.parse(result);
+      destination = { restaurant_id: preview.restaurant_id, delivery_address: preview.delivery_address };
+    }
+    if (destination && cart.restaurant_id && cart.restaurant_id !== destination.restaurant_id) destination = undefined;
     if (name === "place_order" || name === "track_order" || name === "cancel_order") {
       order = schema.orderOutput.parse(result);
     }

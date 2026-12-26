@@ -8,14 +8,14 @@ import { userColumns, type User } from "./auth.js";
 import { assertRestaurantOpen, getDishSafetyViolations, HIGH_VALUE_THRESHOLD } from "./guardrails.js";
 import type { CartLine } from "./orders.js";
 
-type CartRow = { id: string; restaurant_id: string | null };
+type CartRow = { id: string; restaurant_id: string | null; current_confirmation_id: string | null };
 type Context = { client: PoolClient; cart: CartRow; user: User };
 
 // All reads, edits and checkout use the same lock order. Re-read the profile after
 // waiting for the cart so a preference change is enforced even on a queued request.
 export async function lockCart(client: PoolClient, userId: string): Promise<Context> {
   const cart = (await client.query<CartRow>(
-    "SELECT id, restaurant_id FROM carts WHERE user_id = $1 FOR UPDATE", [userId],
+    "SELECT id, restaurant_id, current_confirmation_id FROM carts WHERE user_id = $1 FOR UPDATE", [userId],
   )).rows[0];
   if (!cart) throw new AppError(404, "CART_NOT_FOUND", "Cart not found.");
   const user = (await client.query<User>(
@@ -65,8 +65,11 @@ export function assertSafe(items: Array<Pick<CartLine, "allergens" | "jain_frien
 }
 
 async function setRestaurant({ client, cart }: Context, restaurantId: string | null) {
-  await client.query("UPDATE carts SET restaurant_id = $2, updated_at = NOW() WHERE id = $1", [cart.id, restaurantId]);
+  // Invalidate on every edit, including a clear followed by rebuilding the same lines.
+  await client.query("UPDATE carts SET restaurant_id = $2, current_confirmation_id = NULL, updated_at = NOW() WHERE id = $1",
+    [cart.id, restaurantId]);
   cart.restaurant_id = restaurantId;
+  cart.current_confirmation_id = null;
 }
 
 export async function emptyCart(ctx: Context) {

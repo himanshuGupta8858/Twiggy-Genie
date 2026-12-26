@@ -187,7 +187,7 @@ The [verifier](scripts/verify-deployed.mjs) also accepts `BASE_URL` and defaults
 - [x] Run typecheck, build, the offline test suite and the browser smoke test for Module 14.
 - [x] Review `git status --short` and run the staged credential scan for Module 14.
 
-Repeat the live verifier after deploying the session and fallback changes. The Module 14 checks used offline models.
+The Module 14 release (`273b311`) passed 16/16 live checks. A separate multi-turn check then found that a quantity change could reset the checkout address. The [walkthrough](WALKTHROUGH.md#address-regression) reproduces this case. After upgrading, existing carts keep their items and need a fresh preview. Only the newest preview can be approved.
 
 Run `node scripts/check-staged.mjs` to scan the Git index for ignored files and common credential patterns. To enable the same pre-commit check in a fresh clone, run `git config --local core.hooksPath .githooks`.
 

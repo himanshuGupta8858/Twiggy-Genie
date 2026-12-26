@@ -251,6 +251,28 @@ test("checkout denies missing, foreign, changed and replayed previews and suppor
   assert.equal((await a.call("track_order", { order_id: order.order_id })).order_id, order.order_id);
 });
 
+test("only the latest destination can be approved, even if the cart lines are identical", async () => {
+  const a = await connect();
+  await a.call("add_to_cart", { dish_id: "D0001", quantity: 1 });
+  const old = await a.call("preview_order");
+  const delivery_address = "Indiranagar, Bengaluru";
+  const current = await a.call("preview_order", { delivery_address });
+  await a.fails("place_order", { confirmation_id: old.confirmation_id }, "CART_MODIFIED");
+  const order = await a.call("place_order", { confirmation_id: current.confirmation_id });
+  assert.equal(order.delivery_address, delivery_address);
+});
+
+test("restoring the same quantity cannot reactivate a preview invalidated by a cart edit", async () => {
+  const a = await connect();
+  const set = (quantity: number) => a.call("add_to_cart", { dish_id: "D0001", quantity, mode: "set" });
+  await set(1);
+  const { confirmation_id } = await a.call("preview_order");
+  await set(2);
+  await set(1);
+  await a.fails("place_order", { confirmation_id }, "CART_MODIFIED");
+  assert.equal((await a.call("view_cart")).total, 343);
+});
+
 test("an expired MCP preview is invalid, leaves the cart intact and permits a new preview", async () => {
   const a = await connect();
   await a.call("add_to_cart", { dish_id: "D0001", quantity: 1 });

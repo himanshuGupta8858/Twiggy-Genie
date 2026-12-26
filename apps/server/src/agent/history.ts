@@ -38,6 +38,20 @@ export async function clearChatHistory(userId: string, session: string) {
   return result.rowCount;
 }
 
+// A destination belongs to this checkout only. An assistant reply, a preview
+// from another chat, or an edited/rebuilt cart cannot supply the address.
+export async function activeDestination(userId: string, history: ChatMessage[]) {
+  const preview = history.flatMap(m => m.tool_calls ?? []).findLast(c => !c.isError && c.name === "preview_order");
+  if (!preview?.args.delivery_address || typeof preview.result.confirmation_id !== "string") return;
+  const { rows } = await pool.query<{ delivery_address: string; restaurant_id: string }>(
+    `SELECT p.delivery_address, p.restaurant_id FROM carts c
+     JOIN order_confirmations p ON p.id = c.current_confirmation_id AND p.user_id = c.user_id
+     WHERE c.user_id = $1 AND p.id = $2 AND p.used_at IS NULL AND p.expires_at > clock_timestamp()`,
+    [userId, preview.result.confirmation_id],
+  );
+  return rows[0];
+}
+
 export async function saveTurn(
   userId: string, session: string, message: string, reply: string, calls: ToolTraceEntry[],
 ) {

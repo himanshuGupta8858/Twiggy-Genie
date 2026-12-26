@@ -523,6 +523,44 @@ test("six edits and a separate yes place exactly the updated Indiranagar preview
     [{ delivery_address: address }]);
 });
 
+test("an address-only change survives subsequent quantity edits, automatic preview and placement", async () => {
+  const { profile } = await account({ budget: 800 });
+  const address = "Indiranagar, Bengaluru";
+  await ask(profile, "Order one dosa", add("D0001"), "Added.");
+  await ask(profile, "Make it two", setQuantity(2), "Updated.");
+  const moved = await ask(profile, "Yes, but change delivery address to Indiranagar, Bengaluru first",
+    ["preview_order", { delivery_address: address }], "Please review.");
+  assert.equal(lastPreview(moved.tool_calls)?.delivery_address, address);
+  assert.equal(moved.order, null);
+  const one = await ask(profile, "Actually keep only one", setQuantity(1), "Updated.");
+  const p = lastPreview(one.tool_calls)!;
+  assert.equal(p.total, 343);
+  assert.equal(p.delivery_address, address);
+  assert.equal(one.tool_calls.at(-1)?.args.delivery_address, address);
+  assert.ok(one.reply.includes(address) && !one.reply.includes(profile.address));
+  const placed = await ask(profile, "Yes", place(p.confirmation_id), "Placed.");
+  assert.equal(placed.order?.delivery_address, address);
+  const next = await ask(profile, "Order another dosa", add("D0001"), "Ready.");
+  assert.equal(lastPreview(next.tool_calls)?.delivery_address, profile.address);
+});
+
+test("checkout override survives an explicit preview but cannot leak between sessions or survive a profile reset", async () => {
+  const { profile } = await account({ budget: 800 });
+  const address = "Indiranagar, Bengaluru";
+  const move: Step = ["preview_order", { delivery_address: address }];
+  await ask(profile, "Add a dosa to Indiranagar, Bengaluru", add("D0001"), move, "Ready.");
+  const edited = await ask(profile, "Make it two", setQuantity(2), preview, "Updated.");
+  assert.equal(lastPreview(edited.tool_calls)?.delivery_address, address);
+  const reset = await ask(profile, "Use my saved address", preview, "Review.");
+  assert.equal(lastPreview(reset.tool_calls)?.delivery_address, profile.address);
+  await ask(profile, "Deliver to Indiranagar, Bengaluru", move, "Ready.");
+  const other = await runAgentTurn(profile, { session_id: "new", message: "Review my cart",
+    overrideModel: mock(preview, "Ready.") });
+  assert.equal(lastPreview(other.tool_calls)?.delivery_address, profile.address);
+  const original = await ask(profile, "Keep only one", setQuantity(1), "Ready.");
+  assert.equal(lastPreview(original.tool_calls)?.delivery_address, profile.address);
+});
+
 // These tests also run when the developer's own environment disables fallback.
 function mockLocations(t: TestContext) {
   for (const [key, value] of Object.entries({ GOOGLE_VERTEX_LOCATION: "us", GOOGLE_VERTEX_FALLBACK_LOCATION: "global" })) {

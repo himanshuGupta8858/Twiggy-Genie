@@ -56,6 +56,8 @@ export async function ensureSchema(): Promise<void> {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      ALTER TABLE carts ADD COLUMN IF NOT EXISTS current_confirmation_id TEXT;
+
       CREATE TABLE IF NOT EXISTS cart_items (
         id UUID PRIMARY KEY,
         cart_id UUID NOT NULL REFERENCES carts(id) ON DELETE CASCADE,

@@ -32,6 +32,9 @@ export async function previewOrder(user: User, input: z.input<typeof previewInpu
        VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,clock_timestamp() + INTERVAL '10 minutes') RETURNING expires_at`,
       [id, user.id, cart.restaurant.id, hash, address, JSON.stringify(cart.items), cart.total, cart.exceeds_2000_limit],
     );
+    // The cart lock serializes previews, including address-only changes. Only
+    // the most recent one may authorize checkout, even for identical items.
+    await client.query("UPDATE carts SET current_confirmation_id = $1 WHERE id = $2", [id, ctx.cart.id]);
     const warnings: string[] = [];
     if (cart.exceeds_budget) warnings.push(`Order exceeds your budget of ₹${cart.user_budget}.`);
     if (cart.exceeds_2000_limit) warnings.push("Orders above ₹2,000 require explicit re-confirmation.");
@@ -74,10 +77,11 @@ export async function placeOrder(user: User, input: z.input<typeof orderInput>) 
 
     const ctx = await lockCart(client, user.id);
     const cart = await readCart(ctx);
-    if (!cart.items.length || !cart.restaurant || row.restaurant_id !== cart.restaurant.id
+    if (ctx.cart.current_confirmation_id !== confirmationId ||
+        !cart.items.length || !cart.restaurant || row.restaurant_id !== cart.restaurant.id
       || computeCartHash(cart.restaurant.id, cart.items, row.delivery_address) !== row.cart_hash
       || cart.total !== row.total) {
-      throw new AppError(409, "CART_MODIFIED", "Your cart or its price changed. Request a new preview.");
+      throw new AppError(409, "CART_MODIFIED", "Your cart, price or preview changed. Review the latest preview.");
     }
     assertRestaurantOpen(cart.restaurant);
     assertSafe(cart.items, ctx.user);

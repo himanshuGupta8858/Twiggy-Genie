@@ -25,6 +25,17 @@ Open [Twiggy Genie on Render](https://twiggy-genie-2luh.onrender.com). Use a fre
 
 Chat uses billable Vertex calls. Keep the bearer dialog closed while projecting or recording. Use test profiles for the live demo.
 
+## Address regression
+
+Use a fresh Bengaluru sandbox with a ₹800 budget, vegetarian diet and peanut exclusion. Keep the cart and the latest tool result visible.
+
+1. Ask “Make it two” before adding anything. Expect one question and no edit.
+2. Ask “Order one Mysore Masala Dosa from Chaat Hub 1. Keep it vegetarian, no peanuts, under ₹800 total.” Check the ₹343 preview, then say “Make it two” and check ₹686.
+3. Say “Yes, but change delivery address to Indiranagar, Bengaluru first.” Verify a new preview and zero orders.
+4. Say “Actually keep only one.” Read the address in the latest `preview_order` result. Confirm only if both the address and the ₹343 total are correct. Review the order receipt, then cancel the simulated order.
+
+On the Module 14 deployment, step 4 produced a reply mentioning Indiranagar while the tool returned MG Road. The test stopped before checkout. The fix carries the validated destination into the next preview and requires the cart's newest confirmation ID under lock. A hash alone cannot tell which of two otherwise identical previews is current. See the [agent regression tests](apps/server/test/agent.test.ts) and [MCP checks](apps/server/test/mcp.test.ts).
+
 ## Questions to expect
 
 ### A short technical walkthrough

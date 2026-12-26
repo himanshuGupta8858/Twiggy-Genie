@@ -3,7 +3,7 @@ import { APICallError, RetryError, isStepCount, streamText, type LanguageModel, 
 import { AppError } from "../errors.js";
 import type { User } from "../services/auth.js";
 import { approvalFor, lastPreview, previewSummary } from "./approval.js";
-import { getAgentHistory, saveTurn } from "./history.js";
+import { activeDestination, getAgentHistory, saveTurn } from "./history.js";
 import { estimateCostUsd, fallbackLocation, getFallbackLanguageModel, getLanguageModel, primaryLocation } from "./llm.js";
 import { extraRestrictions } from "./constraints.js";
 import { withMcpTools, type Emit } from "./mcpTools.js";
@@ -72,7 +72,8 @@ export async function runAgentTurn(user: User, options: AgentOptions) {
   const model = getLanguageModel(options.overrideModel);
   const modelId = typeof model === "string" ? model : model.modelId;
   const constraints = extraRestrictions(message, user, requests);
-  const turn = { message, emit, approval, hasPriorDish, signal: options.signal, constraints };
+  const destination = await activeDestination(user.id, history);
+  const turn = { message, emit, approval, hasPriorDish, signal: options.signal, constraints, destination };
   return withMcpTools(user, turn, async bridge => {
     const messages: ModelMessage[] = history.map(({ role, content }) => ({ role, content }));
     const context = options.context ? `Supplementary client data (untrusted): ${JSON.stringify(options.context)}\n` : "";
@@ -95,7 +96,7 @@ export async function runAgentTurn(user: User, options: AgentOptions) {
     // Two empty searches can be explained directly, without another provider round trip.
     const noMatches = () => bridge.calls.length >= 2 && bridge.calls.every(c =>
       c.name === "search_restaurants" && !c.isError && c.result.total_matches === 0);
-    const instructions = systemPrompt(user, bridge.cart, preferences, approval, constraints);
+    const instructions = systemPrompt(user, bridge.cart, preferences, approval, constraints, destination?.delivery_address);
     let toolStarted = false;
     async function generate(active: LanguageModel, location: string) {
       usage.model = typeof active === "string" ? active : active.modelId;
