@@ -10,7 +10,7 @@ Twiggy is a food ordering demo for six Indian cities. The same PostgreSQL catalo
 - **Commerce API** under `/api` handles accounts, profiles, menus, carts, order previews, placement, tracking, cancellation and group links.
 - **Remote MCP** at `/mcp` exposes eight tools over Streamable HTTP. An MCP client can use the commerce functions without configuring a model on the server.
 
-Start with the [judge walkthrough](WALKTHROUGH.md) for a live demo and design questions. See [Architecture and walkthrough](ARCHITECTURE.md) for the checkout transaction and decision rules, and [per-intent results](evals/RESULTS.md) for the measured outcomes.
+Start with the [judge walkthrough](WALKTHROUGH.md) for a live demo and design questions. See [Architecture and walkthrough](ARCHITECTURE.md) for the checkout transaction and decision rules, and [per-intent results](evals/FINAL_EVAL.md) for the latest measured outcomes.
 
 ## Quickstart
 
@@ -116,6 +116,10 @@ Tests and browser checks use temporary schemas with offline AI fixtures. The [15
 
 ## Live evaluation results
 
+**Module 16 · [35/40 (87.5%)](evals/FINAL_EVAL.md)** with zero request errors and zero constraint violations. At `2026-12-26T14:46:19.321Z` the local server ran commit `1676ee64c70eff8e3ebaa8c52ad287eac25925f5` against live US Vertex Gemini 3.5 Flash using two workers and 40 fresh profiles. Median latency was 12.028 s and p95 was 23.148 s per intent. The run averaged 2.38 tool calls and reported 320,512 tokens (estimated US$0.563940). All five misses stayed in the denominator. The open catalog had no matching paneer biryani in Pune, chicken biryani in Delhi or Pune, or dessert at ₹150 or less from a Desserts restaurant in Mumbai or Hyderabad.
+
+The historical [35/40 run](evals/RESULTS.md) was recorded at `2026-12-24T20:12:42.576Z` and first committed in `9fecab93f4db278779a35205ce62d70bf1858b12`. The report does not identify the exact working tree used for that run.
+
 For a US-only run, set both Vertex locations to `us`. Set `EVAL_STOP_ON_ERROR=true` to abort both workers on a failed chat request and leave the output files untouched. The default evaluation counts request errors in the full run.
 
 **Module 13, local server with US Vertex.** The [full first run](evals/MODULE13.md) passed 24/40 (60%). Twelve intents had provider request errors, four had no matching cart and the grader recorded zero constraint violations. Median agent latency was 5.722 s and p95 was 22.891 s including failures. The run averaged 1.57 tool calls and reported 182,684 tokens (estimated US$0.3266). All six clarification cases returned in 37–89 ms without a model call. The run prompted a refinement to preserve the main ingredient when offering biryani alternatives. Neither unavailable items nor provider errors are excluded from the denominator.
@@ -186,8 +190,8 @@ The [verifier](scripts/verify-deployed.mjs) also accepts `BASE_URL` and defaults
 
 - [x] Set the deployed URL above and check the homepage from a signed-out browser.
 - [x] Verify the published release (`d30d6dc`) at that URL. All 16 live checks and 15 project MCP scenarios passed.
-- [x] Run typecheck, build, the offline test suite and browser smoke checks for that release. All 106 automated tests passed.
-- [x] Review `git status --short` and run the staged credential scan for that release. No ignored files or credential matches appeared in the index.
+- [x] Run typecheck, build, the offline test suite and browser smoke checks for Module 16 (`1676ee6`). All 115 automated tests and seven browser groups passed locally.
+- [x] Review `git status --short` and run the staged credential scan for Module 16. No ignored files or credential matches appeared in the index.
 
 The Module 14 release (`273b311`) passed 16/16 live checks. A separate multi-turn check then found that a quantity change could reset the checkout address. The [walkthrough](WALKTHROUGH.md#address-regression) reproduces this case. After upgrading, existing carts keep their items and need a fresh preview. Only the newest preview can be approved.
 
