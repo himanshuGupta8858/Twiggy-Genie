@@ -10,11 +10,37 @@ Twiggy is a food ordering demo for six Indian cities. The same PostgreSQL catalo
 - **Commerce API** under `/api` handles accounts, profiles, menus, carts, order previews, placement, tracking, cancellation and group links.
 - **Remote MCP** at `/mcp` exposes eight tools over Streamable HTTP. An MCP client can use the commerce functions without configuring a model on the server.
 
-Start with the [judge walkthrough](WALKTHROUGH.md) for a live demo and design questions. See [Architecture and walkthrough](ARCHITECTURE.md) for the checkout transaction and decision rules, and [per-intent results](evals/FINAL_EVAL.md) for the latest measured outcomes.
+[Test login](#test-login-and-judge-access) · [Feature status](#feature-status) · [Local setup](#quickstart) · [AI usage log](#ai-usage-log) · [Architecture](ARCHITECTURE.md) · [Evaluation results](evals/FINAL_EVAL.md)
+
+## Test login and judge access
+
+1. Open the [live app](https://twiggy-genie-2luh.onrender.com/) in a private window and select **Quick Eval Sandbox**. Each sandbox creates a fresh account with its own cart and order history. No email or password is required.
+2. Choose **Bengaluru**, **Vegetarian**, **Peanut** under **Allergens to avoid**, and an **Order budget** of ₹500. Select **Start Sandbox**.
+3. Ask “Find a spicy vegetarian meal under ₹300 that arrives in 30 minutes. No peanuts. Show me a preview.” Check the tool trace, price, ETA and delivery address. Stop at the preview or explicitly confirm to see a simulated order progress.
+
+For a reusable login, choose **Sign Up**, create a test account and use **Sign In** on later visits. For MCP access to the same cart, select **MCP** in the app and keep the bearer token private. Calling [`POST /api/eval/token`](#connect-an-mcp-client) separately creates a different user.
+
+## Feature status
+
+| Requirement | Status | What to check |
+| --- | --- | --- |
+| M1 · Auth and profiles | Implemented | Sign up, edit preferences and compare isolated carts in separate browser sessions. |
+| M2 · Commerce | Implemented | Filter by diet, price, spice and ETA. Edit a cart, preview, track and cancel an eligible simulated order. |
+| M3 · Remote MCP | Verified with SDK and Inspector | [Connect over Streamable HTTP](#connect-an-mcp-client) and discover all eight authenticated tools. |
+| M4 · Genie | Tested live | Try “make it two” with an empty cart, then with one dish. An address or quantity edit requires a fresh preview before approval. |
+| M5 · Guardrails | Tested in code and live | The server checks diet, allergens, open status and confirmation validity. See the [15 project test cases](apps/server/test/hidden_traps.test.ts) for budget and merchant-text checks. |
+| M6 · Evaluations | 40 intents run | [35 passed](evals/FINAL_EVAL.md), with zero measured constraint violations and zero request errors. The five inventory misses count as failures. |
+| G1 · Streaming and tool trace | Implemented | Expand the tool calls while reviewing a chat response. |
+| G2 · Preference memory | Implemented | Genie derives preferences from the user's last 20 non-cancelled orders. A fresh sandbox starts without history. |
+| G3 · Live tracking | Implemented | Order milestones appear in chat via server-sent events (SSE). |
+| Bonus · Hinglish | Tested live | Ask “bhai kuch teekha veg bhej 300 ke andar”. |
+| Bonus · Voice | Tested in desktop Chrome | Dictate a request and turn on **Read aloud**. Speech support and microphone permissions vary by device. |
+| Bonus · Group ordering | Implemented | Share a group link, add guest picks and review the host's import for skipped items. |
+| Bonus · Time and weather | Tested live | Suggestions use IST and city weather. If forecasts are unavailable, time and profile preferences still apply. |
 
 ## Quickstart
 
-Use Node.js 24.2+ (24 LTS recommended), npm, Docker Desktop or Engine with Compose, and a free local port 5432. Run commands from the repository root.
+Use Node.js 24.2+ (24 LTS recommended), npm, Docker Desktop or Engine with Compose, and a free local port 5432. Run commands from the repository root. The [`.env.example`](.env.example) template lists the configuration options.
 
 ```sh
 npm ci
@@ -99,6 +125,18 @@ For MCP clients, missing, unknown, foreign, expired and used IDs return `INVALID
 After building, run `npm run check:voice` with local PostgreSQL and Chrome available. Set `CHROME_PATH` outside the default Windows installation. Click the microphone and say “something spicy”. Chrome may send speech to its recognition service. The check waits for the keyword, submits a fixed meal request to live Vertex (billable), verifies a preview and checks browser speech playback. It stops before checkout and removes the test schema.
 
 For the deployed version, run `npm run check:voice -- https://twiggy-genie-2luh.onrender.com`. This creates a persistent test account on the deployment. It sends only the fixed test prompt to chat and leaves the preview unconfirmed.
+
+## AI usage log
+
+I used ChatGPT and Codex throughout development for planning, code generation, debugging, testing and documentation. The table records what they helped produce and how the results were checked.
+
+| Stage | AI assistance | Verification |
+| --- | --- | --- |
+| Design and implementation | Mapped the brief to the PostgreSQL schema, Express routes, shared MCP tools, React UI and deployment setup. Generated and revised code across these components. | Compared the [tool contract](ARCHITECTURE.md#mcp-contract) with the brief, verified the seeded catalog and exercised the tools with MCP Inspector. |
+| Checkout and safety | Traced a case where chat mentioned the new delivery address while the preview retained the old one. Updated checkout to carry the address forward and reject superseded approvals. | Replayed the [address regression](WALKTHROUGH.md#address-regression) and checked the stored order. Added [agent](apps/server/test/agent.test.ts) and [MCP](apps/server/test/mcp.test.ts) tests for edits and replay. |
+| Evaluation and release | Built the intent runner, grader and browser checks. Analyzed failures and drafted the README and walkthrough. | Checked persisted carts and orders against the supplied intents, regraded the saved traces and retained all five misses in the [published results](evals/FINAL_EVAL.md). |
+
+**Runtime AI.** Gemini 3.5 Flash on Vertex AI interprets requests and selects tools. The backend validates each action and owns confirmation and order state. The [evaluation section](#live-evaluation-results) reports model usage, cost and latency separately.
 
 ## Tests and live evaluation
 
@@ -189,9 +227,9 @@ The [verifier](scripts/verify-deployed.mjs) also accepts `BASE_URL` and defaults
 **Pre-submission checklist**
 
 - [x] Set the deployed URL above and check the homepage from a signed-out browser.
-- [x] Verify the published release (`d30d6dc`) at that URL. All 16 live checks and 15 project MCP scenarios passed.
-- [x] Run typecheck, build, the offline test suite and browser smoke checks for Module 16 (`1676ee6`). All 115 automated tests and seven browser groups passed locally.
-- [x] Review `git status --short` and run the staged credential scan for Module 16. No ignored files or credential matches appeared in the index.
+- [x] Check the deployed app with the live verifier (16/16) and the project's MCP scenarios (15/15). A separate five-turn conversation placed exactly one approved simulated order after quantity and address edits.
+- [x] Verify [`c750cf5`](https://github.com/himanshuGupta8858/Twiggy-Genie/commit/c750cf545c68abf752cf42f4a6c4a4df6e604dc3) locally. Typecheck, production build, 116 automated tests, two database checks and seven browser groups passed. The [40-intent evaluation](evals/FINAL_EVAL.md) identifies its own measured commit.
+- [x] Review tracked files and scan reachable Git history for common credential patterns. The scan found no matches.
 
 The Module 14 release (`273b311`) passed 16/16 live checks. A separate multi-turn check then found that a quantity change could reset the checkout address. The [walkthrough](WALKTHROUGH.md#address-regression) reproduces this case. After upgrading, existing carts keep their items and need a fresh preview. Only the newest preview can be approved.
 
