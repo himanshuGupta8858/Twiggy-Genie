@@ -24,6 +24,8 @@ services:
         value: gemini-3.5-flash
       - key: GOOGLE_VERTEX_LOCATION
         value: us
+      - key: GOOGLE_VERTEX_FALLBACK_LOCATION
+        value: global
       - key: GOOGLE_VERTEX_PROJECT
         sync: false
       - key: GOOGLE_VERTEX_CREDENTIALS_JSON

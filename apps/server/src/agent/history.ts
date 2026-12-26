@@ -19,6 +19,18 @@ export async function getChatHistory(userId: string, session: string, limit?: nu
   return rows.reverse();
 }
 
+// Keep the model window bounded. Older requests still carry restrictions, but
+// retrieving their assistant replies and catalog traces would be expensive.
+export async function getAgentHistory(userId: string, session: string) {
+  const history = await getChatHistory(userId, session, 20);
+  if (history.length < 20) return { history, requests: history };
+  const { rows } = await pool.query<Pick<ChatMessage, "role" | "content">>(
+    "SELECT role, content FROM chat_messages WHERE user_id = $1 AND session_id = $2 AND role = 'user' ORDER BY created_at, id",
+    [userId, session],
+  );
+  return { history, requests: rows };
+}
+
 export async function clearChatHistory(userId: string, session: string) {
   const result = await pool.query(
     "DELETE FROM chat_messages WHERE user_id = $1 AND session_id = $2", [userId, session],

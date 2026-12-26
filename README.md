@@ -153,6 +153,7 @@ The server reads limits at startup. Defaults are in [the environment template](.
 
 | Control | Default | Scope |
 | --- | ---: | --- |
+| `GOOGLE_VERTEX_LOCATION` and `GOOGLE_VERTEX_FALLBACK_LOCATION` | `us` and `global` | One retry for a transient provider failure before any text or tool call. The retry sends the same chat context to the fallback location. Set both to `us` to keep requests in the US. |
 | `API_RPM` and `MCP_RPM` | 600 each | Independent per-IP minute windows. Health checks bypass both. |
 | `AUTH_RPM` and `EVAL_TOKEN_RPM` | 30 and 90 | Login and signup share one IP limit. The judge token route has its own. |
 | `CHAT_IP_RPM` and `CHAT_USER_RPM` | 90 and 15 | Both apply to new chat turns, including streaming. |
@@ -167,6 +168,8 @@ Leave `TRUST_PROXY_HOPS=0` for direct connections. Behind a proxy, configure its
 
 For a local HTTP 429, check `Retry-After` and the error code. `RATE_LIMITED` indicates a minute limit, `CHAT_BUSY` means all slots are occupied and `CHAT_DAILY_LIMIT` means chat admission is paused. MCP and carts remain independent of the daily chat budget. For a 502 `LLM_ERROR`, use `X-Request-ID` to find the matching `chat_model_failure` event. An `upstream_status` of 429 identifies provider throttling. Check the existing cart or order before retrying a checkout.
 
+Genie carries recognized dietary restrictions, allergen exclusions and numeric limits across follow-up requests. For example, after “vegetarian without dairy under ₹350”, asking for a dessert still excludes dairy. Starting a new chat clears session restrictions. Profile safeguards always apply.
+
 ### Live Deployment & Verification
 
 From the project root, verify the public deployment or substitute your own HTTPS origin.
@@ -179,9 +182,12 @@ The [verifier](scripts/verify-deployed.mjs) also accepts `BASE_URL` and defaults
 
 **Pre-submission checklist**
 
-- [ ] Set the deployed URL above and check the homepage from a signed-out browser.
-- [ ] Run the verifier against that URL and confirm every row passes.
-- [ ] Review `git status --short` for credentials, local reports and raw traces before submitting.
+- [x] Set the deployed URL above and check the homepage from a signed-out browser.
+- [x] Verify the published Module 13 release (`3087f7d`) at that URL. All 16 checks passed.
+- [x] Run typecheck, build, the offline test suite and the browser smoke test for Module 14.
+- [x] Review `git status --short` and run the staged credential scan for Module 14.
+
+Repeat the live verifier after deploying the session and fallback changes. The Module 14 checks used offline models.
 
 Run `node scripts/check-staged.mjs` to scan the Git index for ignored files and common credential patterns. To enable the same pre-commit check in a fresh clone, run `git config --local core.hooksPath .githooks`.
 

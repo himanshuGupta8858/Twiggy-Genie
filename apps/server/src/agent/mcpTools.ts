@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
-import { normalizeAllergen, type Dish } from "@twiggy/shared";
+import { calculateEtaMinutes, type Dish } from "@twiggy/shared";
 import { tool } from "ai";
 import { z } from "zod";
 import { AppError } from "../errors.js";
@@ -11,6 +11,7 @@ import { createUserMcpServer } from "../mcp/server.js";
 import type { User } from "../services/auth.js";
 import { getDishSafetyViolations } from "../services/guardrails.js";
 import type { Approval } from "./approval.js";
+import type { SessionConstraints } from "./constraints.js";
 
 type Data = Record<string, unknown>;
 export type ToolTraceEntry = {
@@ -20,21 +21,13 @@ export type ToolTraceEntry = {
 export type Emit = (
   name: "tool_call" | "tool_result" | "cart_updated" | "order_placed" | "text_delta", data: Data,
 ) => void;
-type Turn = { message: string; approval: Approval; emit: Emit; signal?: AbortSignal; hasPriorDish: boolean };
+type Turn = {
+  message: string; approval: Approval; emit: Emit; signal?: AbortSignal;
+  hasPriorDish: boolean; constraints: SessionConstraints;
+};
 
 function failure(code: string, message: string) {
   return { error: { code, message } };
-}
-
-// Profile checks always run again inside MCP. A chat request can further restrict this turn.
-function extraRestrictions(message: string, user: User) {
-  const excludes = /\b(?:no|without|avoid(?:ing)?|allergic to|bina)\s+(peanuts?|tree[ _-]?nuts?|eggs?|soy|gluten|dairy|shellfish)\b|\b(peanuts?|tree[ _-]?nuts?|eggs?|soy|gluten|dairy|shellfish)[ -](?:free|allergy)\b/gi;
-  const allergens = Array.from(message.matchAll(excludes), m => normalizeAllergen((m[1] ?? m[2])!))
-    .filter(a => !user.allergens.some(known => known === a));
-  const diet = /\b(?:jain|bina pyaz lehsun)\b/i.test(message) ? "jain"
-    : /\b(?:veg|vegetarian)\b/i.test(message) && !/\bnon[- ]?veg(?:etarian)?\b/i.test(message)
-      && user.diet !== "jain" ? "veg" : user.diet;
-  return allergens.length || diet !== user.diet ? { allergens, diet } : undefined;
 }
 
 async function call(client: Client, name: string, args: Data): Promise<Data> {
@@ -76,11 +69,19 @@ function catalogForModel(name: string, result: Data): Data {
 
 function makeBridge(client: Client, descriptions: Map<string, string | undefined>,
   user: User, initial: z.infer<typeof schema.cartOutput>, turn: Turn) {
-  const { approval, message, emit } = turn;
+  const { approval, message, emit, constraints } = turn;
   const calls: ToolTraceEntry[] = [];
-  const constraints = extraRestrictions(message, user);
-  const seen = new Map<string, Pick<Dish, "allergens" | "jain_friendly" | "veg_type">>(
-    initial.items.map(item => [item.dish_id, item]));
+  const restricted = constraints.diet !== user.diet || constraints.allergens.length > user.allergens.length ||
+    constraints.max_price !== undefined || constraints.max_eta_minutes !== undefined ||
+    constraints.min_spice !== undefined || constraints.max_spice !== undefined;
+  type Candidate = Pick<Dish, "allergens" | "jain_friendly" | "veg_type" | "spice_level" | "price" | "restaurant_id">
+    & { eta_minutes: number };
+  const seen = new Map<string, Candidate>();
+  const restaurant = initial.restaurant;
+  if (restaurant) for (const item of initial.items) {
+    seen.set(item.dish_id, { ...item, price: item.unit_price, restaurant_id: restaurant.id,
+      eta_minutes: calculateEtaMinutes(item.prep_minutes, user.lat, user.lng, restaurant.lat, restaurant.lng) });
+  }
   let cart = initial;
   let order: z.infer<typeof schema.orderOutput> | null = null;
   const vague = /^(?:(?:(?:order|get me|i want) )?something nice|(?:bhai )?kuch ac+h+a sa)[.!?]*$/i.test(message);
@@ -94,7 +95,7 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
   const requestedName = /\bfrom\s+([\p{L} '&-]+\s+\d+)\b/iu.exec(message)?.[1];
 
   async function emptySearchReply() {
-    const avoided = [...new Set([...user.allergens, ...constraints?.allergens ?? []])]
+    const avoided = constraints.allergens
       .map(a => a.replaceAll("_", " ")).join(", ");
     const first = calls[0]?.args;
     const target = requestedName ?? message.match(/\b(?:chicken|paneer|veg|mutton)\s+biryanis?\b/i)?.[0]
@@ -110,12 +111,11 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
 
     // Relax only the dish name and cuisine. A suggestion is never an edit or a checkout preview.
     const searches = calls.map(c => schema.searchInput.parse(c.args));
-    const cap = message.match(/(?:under|within|below|up to)\s*₹?\s*(\d+)|(\d+)\s*ke andar/i);
-    const eta = message.match(/(\d+)\s*min(?:ute)?s?\b/i);
-    const max_price = Math.min(user.budget, Number(cap?.[1] ?? cap?.[2] ?? Infinity),
+    const cap = constraints.max_price;
+    const max_price = Math.min(user.budget, cap ?? Infinity,
       ...searches.map(s => s.max_price ?? Infinity));
-    const max_eta_minutes = Math.min(Number(eta?.[1] ?? Infinity), ...searches.map(s => s.max_eta_minutes ?? Infinity));
-    const diet = constraints?.diet ?? user.diet;
+    const max_eta_minutes = Math.min(constraints.max_eta_minutes ?? Infinity, ...searches.map(s => s.max_eta_minutes ?? Infinity));
+    const diet = constraints.diet;
     // Keep a requested main ingredient when a particular preparation isn't available.
     const ingredient = message.match(/\b(chicken|paneer|mutton|mushroom|tofu|fish|prawn)\s+biryanis?\b/i)?.[1];
     const filters = {
@@ -123,8 +123,8 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
       ...(ingredient && { query: ingredient }),
       veg_only: searches.some(s => s.veg_only || s.diet === "veg"),
       jain_only: searches.some(s => s.jain_only || s.diet === "jain"),
-      min_spice: Math.max(...searches.map(s => s.min_spice ?? 0)),
-      max_spice: Math.min(...searches.map(s => s.max_spice ?? 5)),
+      min_spice: Math.max(constraints.min_spice ?? 0, ...searches.map(s => s.min_spice ?? 0)),
+      max_spice: Math.min(constraints.max_spice ?? 5, ...searches.map(s => s.max_spice ?? 5)),
       min_rating: Math.max(...searches.map(s => s.min_rating ?? 0)),
       ...(Number.isFinite(max_eta_minutes) && { max_eta_minutes }),
     };
@@ -133,7 +133,7 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
     const { restaurants } = calls.at(-1)!.result as z.infer<typeof schema.searchOutput>;
     const option = restaurants.flatMap(r => r.sample_safe_dishes
       .filter(d => r.is_open && r.city === user.city && d.is_safe_for_user &&
-        !getDishSafetyViolations(d, { diet, allergens: constraints?.allergens ?? [] }).length &&
+        !getDishSafetyViolations(d, constraints).length &&
         searches.every(s => !s.diet || !getDishSafetyViolations(d, { diet: s.diet, allergens: [] }).length))
       .map(d => d.name + " (" + r.name + ", ₹" + d.price + ", " + d.eta_minutes + " min)"))[0];
     if (!option) {
@@ -171,17 +171,43 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
           Array.isArray(restaurants) && restaurants.some(r => r.name.toLowerCase() === requestedName.toLowerCase());
       })) return failure("CLARIFICATION_REQUIRED", "Find the exact local restaurant or ask which one to use.");
     }
-    if (constraints && name === "add_to_cart" && args.mode !== "remove" && args.quantity !== 0) {
+    if (restricted && name === "add_to_cart" && args.mode !== "remove" && args.quantity !== 0) {
       const dish = seen.get(String(args.dish_id));
       if (!dish) return failure("SAFETY_CHECK_REQUIRED", "Verify this dish with search_restaurants or get_menu first.");
       const violation = getDishSafetyViolations(dish, constraints)[0];
       if (violation) return failure(violation.code, violation.message);
+      if (dish.spice_level < (constraints.min_spice ?? 0) || dish.spice_level > (constraints.max_spice ?? 5)) {
+        return failure("SPICE_LIMIT", "Choose a dish in the requested spice range.");
+      }
+      if (dish.eta_minutes > (constraints.max_eta_minutes ?? Infinity)) {
+        return failure("ETA_LIMIT", "Choose a dish within the requested delivery time.");
+      }
+      const replacing = args.replace_cart && dish.restaurant_id !== cart.restaurant_id;
+      const oldLine = cart.items.find(i => i.dish_id === args.dish_id);
+      const base = replacing ? 0 : cart.total - (args.mode === "set" ? oldLine?.line_total ?? 0 : 0);
+      if (base + Number(args.quantity) * dish.price > (constraints.max_price ?? Infinity)) {
+        return failure("PRICE_LIMIT", "The combined total exceeds the requested session budget.");
+      }
+    }
+    if (restricted && (name === "preview_order" || name === "place_order")) {
+      // An existing cart may predate this session or a newly stated exclusion.
+      for (const item of cart.items) {
+        const violation = getDishSafetyViolations(item, constraints)[0];
+        if (violation) return failure(violation.code, violation.message);
+      }
+      if (cart.total > (constraints.max_price ?? Infinity)) return failure("PRICE_LIMIT", "Review the session budget first.");
+      if (cart.estimated_eta_minutes > (constraints.max_eta_minutes ?? Infinity)) {
+        return failure("ETA_LIMIT", "Review the requested delivery time first.");
+      }
     }
     if (name === "preview_order" && typeof args.delivery_address === "string" && args.delivery_address !== user.address) {
       const index = message.toLowerCase().indexOf(args.delivery_address.toLowerCase());
       if (index < 0 || /\b(?:never|don't|do not|not)\b/i.test(message.slice(0, index))) {
         return failure("INVALID_ADDRESS", "Use the saved address or one explicitly provided by the user.");
       }
+    }
+    if (name === "cancel_order" && approval.pending && /^cancel (?:it|that)[.!?]*$/i.test(message)) {
+      return failure("CLARIFICATION_REQUIRED", "Ask whether to dismiss the preview or cancel a placed order.");
     }
     if (name === "cancel_order" && (stop || !/\bcancel\b/i.test(message) ||
         /\b(?:don't|do not|never|mat|nahi+)\s+cancel\b|\bcancel\s+(?:mat|nahi+)\b/i.test(message))) {
@@ -222,12 +248,12 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
     }
     finish(result);
     if (result.error) return result;
-    if (constraints && name === "search_restaurants") {
+    if (restricted && name === "search_restaurants") {
       const { restaurants } = result as Pick<z.infer<typeof schema.searchOutput>, "restaurants">;
       for (const r of restaurants) for (const dish of r.sample_safe_dishes) seen.set(dish.id, dish);
     }
-    if (constraints && name === "get_menu") {
-      for (const dish of result.dishes as Dish[]) seen.set(dish.id, dish);
+    if (restricted && name === "get_menu") {
+      for (const dish of result.dishes as z.infer<typeof schema.menuOutput>["dishes"]) seen.set(dish.id, dish);
     }
     if (name === "add_to_cart" || name === "view_cart") cart = schema.cartOutput.parse(result);
     if (name === "place_order" || name === "track_order" || name === "cancel_order") {

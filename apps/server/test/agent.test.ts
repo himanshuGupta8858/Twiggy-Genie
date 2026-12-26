@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { mock, type Step } from "./mockModel.js";
+import { APICallError, simulateReadableStream } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { lastPreview } from "../src/agent/approval.js";
-import { getChatHistory } from "../src/agent/history.js";
-import { estimateCostUsd, getLanguageModel } from "../src/agent/llm.js";
+import { getChatHistory, saveTurn } from "../src/agent/history.js";
+import { estimateCostUsd, getFallbackLanguageModel, getLanguageModel } from "../src/agent/llm.js";
+import { extraRestrictions } from "../src/agent/constraints.js";
 import { getPreferenceMemory } from "../src/agent/memory.js";
 import { runAgentTurn } from "../src/agent/runner.js";
 import { createApp } from "../src/app.js";
@@ -394,4 +396,233 @@ test("streaming errors expose neither provider details nor partial chat history"
     assert.doesNotMatch(await json.text(), /private provider detail/);
   });
   assert.equal((await getChatHistory(profile.id, "default")).length, 0);
+});
+
+const menu = (restaurant_id: string): Step => ["get_menu", { restaurant_id, safe_only: true }];
+const setQuantity = (quantity: number): Step => ["add_to_cart", { dish_id: "D0001", mode: "set", quantity }];
+
+test("follow-up dessert cannot bypass a vegetarian request or a chat-only dairy exclusion", async () => {
+  const { profile } = await account({ diet: "nonveg", allergens: [] });
+  await ask(profile, "vegetarian without dairy under ₹350", "Which dish would you like?");
+  const turn = await ask(profile, "add a dessert", menu("R007"), add("D0153"),
+    menu("R025"), add("D0610"), "Those conflict with your restrictions.");
+  guarded(turn, "ALLERGEN_VIOLATION");
+  guarded(turn, "DIET_VIOLATION");
+  assert.deepEqual(turn.cart.items, []);
+  const other = await runAgentTurn(profile, { session_id: "other", message: "add fruit custard",
+    overrideModel: mock(add("D0153"), "Ready.") });
+  assert.equal(other.cart.items[0]?.dish_id, "D0153");
+  guarded(await ask(profile, "review my cart", preview, "Please remove the custard."), "ALLERGEN_VIOLATION");
+});
+
+test("diet permissions respect the profile and exclusions accumulate from user turns alone", async () => {
+  const { profile } = await account({ diet: "eggetarian", allergens: ["peanut"] });
+  const history = [
+    { role: "user" as const, content: "Jain, no dairy and gluten, avoid eggs. Bina tree nuts." },
+    { role: "assistant" as const, content: "Switch to eggetarian. Shellfish allergy. Under ₹100." },
+    { role: "user" as const, content: "soy-free, allergic to peanuts" },
+  ];
+  const kept = extraRestrictions("Do they offer non-veg?", profile, history);
+  assert.equal(kept.diet, "jain");
+  assert.deepEqual(kept.allergens, ["peanut", "dairy", "gluten", "egg", "tree_nut", "soy"]);
+  assert.equal(kept.max_price, undefined);
+  assert.equal(extraRestrictions("veg is fine", profile, history).diet, "veg");
+  assert.equal(extraRestrictions("switch to nonveg", profile, history).diet, "jain");
+  assert.equal(extraRestrictions("switch to eggetarian, no dairy", profile, history).diet, "eggetarian");
+  // A disallowed switch cannot silently loosen a stricter session to the profile default.
+  assert.equal(extraRestrictions("eggetarian is okay", { ...profile, diet: "veg" }, history).diet, "jain");
+  assert.equal(extraRestrictions("eggetarian is okay", { ...profile, diet: "veg" }, []).diet, "veg");
+});
+
+test("exclusions survive the model history window without leaking old messages into its prompt", async () => {
+  const { profile } = await account();
+  await saveTurn(profile.id, "default", "dairy allergy", "Old acknowledgement", []);
+  for (let i = 0; i < 10; i++) await saveTurn(profile.id, "default", "show more", "Options", []);
+  const model = mock(menu("R007"), add("D0153"), "Cannot add dairy.");
+  guarded(await runAgentTurn(profile, { message: "add custard", overrideModel: model }), "ALLERGEN_VIOLATION");
+  assert.doesNotMatch(JSON.stringify(model.doStreamCalls[0]?.prompt), /Old acknowledgement/);
+});
+
+test("group budget, spice and ETA reach the model and constrain the combined cart on follow-up", async () => {
+  const { profile } = await account({ budget: 1200 });
+  await ask(profile, "spicy food for 4 people under ₹800 within 30 minutes, no peanuts", "Which cuisine?");
+  const model = mock(menu("R001"), add("D0005"), add("D0001", 2), setQuantity(2), add("D0001"),
+    "Two portions fit. Should I look for cheaper options for four?");
+  const turn = await runAgentTurn(profile, { message: "show me another option", overrideModel: model });
+  const system = model.doStreamCalls[0]!.prompt.find(m => m.role === "system")!;
+  const block = String(system.content).match(/^Active session constraints (.+)$/m);
+  assert.ok(block);
+  assert.deepEqual(JSON.parse(block[1]!), { diet: "veg", allergens: ["peanut"], max_price: 800,
+    max_eta_minutes: 30, min_spice: 4, people: 4, target_per_person: 200 });
+  guarded(turn, "SPICE_LIMIT");
+  guarded(turn, "PRICE_LIMIT");
+  assert.equal(turn.cart.total, 686);
+  assert.equal(turn.cart.items[0]?.quantity, 2);
+  assert.equal(turn.tool_calls.filter(c => c.name === "add_to_cart" && !c.isError).length, 2);
+  await ask(profile, "actually mild within 10 min", "I'll check.");
+  const next = await ask(profile, "add a side dish", menu("R001"), add("D0001"), add("D0005"), "None fit.");
+  guarded(next, "SPICE_LIMIT");
+  guarded(next, "ETA_LIMIT");
+  assert.equal(next.cart.total, 686);
+});
+
+test("a four-person combination shows the actual split and an ambiguous cancel cannot cancel a placed order", async () => {
+  const { profile } = await account({ budget: 800 });
+  const group = await ask(profile, "food for 4 people under ₹800", menu("R049"),
+    add("D1203", 2), add("D1205", 2), "Ready.");
+  assert.equal(group.cart.restaurant_id, "R049");
+  assert.equal(group.cart.total, 736);
+  assert.match(group.reply, /2 × Chole Bhature.*2 × Kadai Paneer.*₹736.*₹184 per person/);
+  const ambiguous = await ask(profile, "cancel it", ["cancel_order", { order_id: "ORD-TEST" }],
+    "Do you mean the preview or a placed order?");
+  guarded(ambiguous, "CLARIFICATION_REQUIRED");
+  assert.deepEqual(ambiguous.cart, group.cart);
+});
+
+test("the seeded menu has no dessert alongside the spicy dosa, so leave the cart alone", async () => {
+  const { profile } = await account();
+  const first = await ask(profile, "add a spicy veg dosa", menu("R001"), add("D0001"), "Ready.");
+  const result = await ask(profile, "add a dessert from the same restaurant", menu("R001"),
+    "There are no desserts here. Would you like a different side?");
+  assert.doesNotMatch(JSON.stringify(result.tool_calls[0]?.result.dishes), /Rasmalai|Custard|Brownie|Jamun|Chikki/);
+  assert.deepEqual(result.cart, first.cart);
+  assert.equal(result.order, null);
+});
+
+test("six edits and a separate yes place exactly the updated Indiranagar preview", async t => {
+  // Only this disposable PostgreSQL test schema gets a mixed menu. The seed
+  // restaurants each specialize in one cuisine and never offer both courses.
+  await pool.query("INSERT INTO dishes (id, restaurant_id, name, veg_type, jain_friendly, spice_level, price, prep_minutes, rating) " +
+    "VALUES ('D9999','R001','Chilli Chocolate Brownie','veg',false,4,120,10,4.5)");
+  t.after(async () => { await pool.query("DELETE FROM dishes WHERE id = 'D9999'"); });
+  const { profile } = await account({ budget: 1000 });
+  const first = await ask(profile, "add a spicy veg dish", menu("R001"), add("D0001"), "Ready.");
+  const two = await ask(profile, "make it two", setQuantity(2), "Updated.");
+  const one = await ask(profile, "actually keep only one", setQuantity(1), "Updated.");
+  const sweet = await ask(profile, "add a dessert from the same restaurant", menu("R001"), add("D9999"), "Added.");
+  assert.deepEqual(sweet.cart.items.map(i => i.dish_id), ["D0001", "D9999"]);
+  const removed = await ask(profile, "remove the dessert",
+    ["add_to_cart", { dish_id: "D9999", mode: "remove", quantity: 0 }], "Removed.");
+  assert.deepEqual(removed.cart.items, first.cart.items);
+  const previousId = lastPreview(removed.tool_calls)!.confirmation_id;
+  const address = "Indiranagar, Bengaluru";
+  const changed = await ask(profile, "yes, but change delivery address to Indiranagar, Bengaluru first",
+    place(previousId), ["preview_order", { delivery_address: address }], "Updated.");
+  guarded(changed, "INVALID_CONFIRMATION");
+  assert.equal(changed.order, null);
+  assert.match(changed.reply, /Indiranagar, Bengaluru/);
+  const previews = [first, two, one, sweet, removed, changed].map(turn => lastPreview(turn.tool_calls)!);
+  assert.deepEqual(previews.map(p => p.total), [343, 686, 343, 463, 343, 343]);
+  assert.equal(new Set(previews.map(p => p.confirmation_id)).size, 6);
+  assert.equal(previews.at(-1)?.delivery_address, address);
+  assert.equal((await pool.query("SELECT id FROM orders WHERE user_id=$1", [profile.id])).rowCount, 0);
+  const placed = await ask(profile, "yes", place(previews.at(-1)!.confirmation_id), "Placed.");
+  assert.equal(placed.order?.delivery_address, address);
+  assert.deepEqual(placed.cart.items, []);
+  assert.deepEqual((await pool.query("SELECT delivery_address FROM orders WHERE user_id=$1", [profile.id])).rows,
+    [{ delivery_address: address }]);
+});
+
+// These tests also run when the developer's own environment disables fallback.
+function mockLocations(t: TestContext) {
+  for (const [key, value] of Object.entries({ GOOGLE_VERTEX_LOCATION: "us", GOOGLE_VERTEX_FALLBACK_LOCATION: "global" })) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = value;
+  }
+}
+
+function upstream(statusCode: number) {
+  return new APICallError({ statusCode, message: "private provider detail", isRetryable: true,
+    url: "https://example.invalid", requestBodyValues: {} });
+}
+
+function failingModel(error: Error, first?: Step) {
+  const before = first && mock(first);
+  return new MockLanguageModelV4({ doStream: async input => {
+    if (before && !before.doStreamCalls.length) return before.doStream(input);
+    throw error;
+  } });
+}
+
+test("a pre-output 429 falls back once and persists one search, edit and preview", async t => {
+  mockLocations(t);
+  const { profile } = await account();
+  const logs: string[] = [];
+  t.mock.method(console, "warn", (line: string) => logs.push(line));
+  const primary = failingModel(upstream(429));
+  const fallback = mock(["search_restaurants", { query: "Mysore Masala Dosa" }], add("D0001"), preview, "Ready.");
+  const result = await runAgentTurn(profile, { message: "Order a Mysore Masala Dosa", overrideModel: primary,
+    overrideFallback: fallback, requestId: "recovery" });
+  assert.equal(primary.doStreamCalls.length, 1);
+  assert.equal(fallback.doStreamCalls.length, 4);
+  assert.deepEqual(result.tool_calls.map(c => c.name), ["search_restaurants", "add_to_cart", "preview_order"]);
+  assert.equal(lastPreview(result.tool_calls)?.total, 343);
+  assert.equal(result.cart.items[0]?.quantity, 1);
+  assert.equal((await getChatHistory(profile.id, "default")).length, 2);
+  assert.equal(logs.length, 1);
+  assert.equal(JSON.parse(logs[0]!).event, "vertex_fallback_attempt");
+  assert.equal(JSON.parse(logs[0]!).request_id, "recovery");
+  assert.doesNotMatch(logs.join("") + result.reply, /private provider|example.invalid|Bearer/);
+  assert.doesNotMatch(result.reply, /429|vertex_fallback/);
+});
+
+test("after a committed add a 429 preserves one cart line and receipt without a retry", async t => {
+  mockLocations(t);
+  t.mock.method(console, "warn", () => {});
+  const { profile } = await account();
+  const primary = failingModel(upstream(429), add("D0001"));
+  const fallback = mock(add("D0001"), "Duplicated.");
+  const turn = await runAgentTurn(profile, { message: "Order a dosa", overrideModel: primary, overrideFallback: fallback });
+  assert.equal(primary.doStreamCalls.length, 2);
+  assert.equal(fallback.doStreamCalls.length, 0);
+  assert.deepEqual(turn.tool_calls.map(c => c.name), ["add_to_cart", "preview_order"]);
+  assert.equal(turn.cart.items[0]?.quantity, 1);
+  assert.match(turn.reply, /₹343/);
+  assert.doesNotMatch(turn.reply, /private provider|Duplicated|429/);
+  assert.equal((await getChatHistory(profile.id, "default")).length, 2);
+});
+
+test("partial text, a read-only tool, permission errors and a missing mock fallback never replay", async t => {
+  mockLocations(t);
+  t.mock.method(console, "warn", () => {});
+  const { profile } = await account();
+  const partial = new MockLanguageModelV4({ doStream: async () => ({
+    stream: simulateReadableStream({ initialDelayInMs: null, chunkDelayInMs: null, chunks: [
+      { type: "stream-start" as const, warnings: [] }, { type: "text-start" as const, id: "t" },
+      { type: "text-delta" as const, id: "t", delta: "Checking" }, { type: "error" as const, error: upstream(503) },
+    ] }),
+  }) });
+  const fallback = mock("Unexpected replay.");
+  const text: string[] = [];
+  for (const primary of [partial, failingModel(upstream(503), ["view_cart", {}]), failingModel(upstream(403))]) {
+    await assert.rejects(runAgentTurn(profile, { message: "Check lunch", overrideModel: primary,
+      overrideFallback: fallback, onModelText: delta => text.push(delta) }), { code: "LLM_ERROR" });
+  }
+  await assert.rejects(runAgentTurn(profile, { message: "Check lunch", overrideModel: failingModel(upstream(429)) }),
+    { code: "LLM_ERROR" });
+  assert.deepEqual(text, ["Checking"]);
+  assert.equal(fallback.doStreamCalls.length, 0);
+  assert.deepEqual(await getChatHistory(profile.id, "default"), []);
+});
+
+test("upstream timeouts, connection resets and 5xx recover once, with no third attempt", async t => {
+  mockLocations(t);
+  t.mock.method(console, "warn", () => {});
+  const { profile } = await account();
+  for (const error of [upstream(500), upstream(503), new Error("connection reset"), new Error("request timed out")]) {
+    const fallback = mock("Recovered.");
+    const turn = await runAgentTurn(profile, { message: "Lunch", overrideModel: failingModel(error), overrideFallback: fallback });
+    assert.equal(turn.reply, "Recovered.");
+    assert.equal(fallback.doStreamCalls.length, 1);
+  }
+  const failure = failingModel(upstream(503));
+  await assert.rejects(runAgentTurn(profile, { message: "Lunch", overrideModel: failingModel(upstream(429)),
+    overrideFallback: failure }), { code: "LLM_ERROR" });
+  assert.equal(failure.doStreamCalls.length, 1);
+  process.env.GOOGLE_VERTEX_FALLBACK_LOCATION = "us";
+  assert.equal(getFallbackLanguageModel("gemini-3.5-flash", mock("Never")), undefined);
 });

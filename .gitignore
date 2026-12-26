@@ -16,4 +16,5 @@ new.json
 evals/results.json
 evals/*.raw.json
 modle*result.md
+module*result.md
 docs/module*/

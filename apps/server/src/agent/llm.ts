@@ -28,28 +28,43 @@ function vertexAuth(): GoogleVertexProviderSettings["googleAuthOptions"] {
   return undefined;
 }
 
-// Reuse the provider's auth client and access-token cache across turns in this process.
-let provider: ReturnType<typeof createVertex> | undefined;
-export function getLanguageModel(overrideModel?: LanguageModel): LanguageModel {
-  if (overrideModel) return overrideModel;
+export const primaryLocation = () => process.env.GOOGLE_VERTEX_LOCATION?.trim() || "us";
+export const fallbackLocation = () => process.env.GOOGLE_VERTEX_FALLBACK_LOCATION?.trim() || "global";
+
+// Each endpoint keeps its own client and access-token cache.
+const providers = new Map<string, ReturnType<typeof createVertex>>();
+function vertexModel(location: string, id: string) {
   if ((process.env.LLM_PROVIDER || "vertex") !== "vertex") {
     throw new AppError(503, "LLM_PROVIDER", "Genie requires the Vertex provider.");
   }
-  provider ??= createVertex({
-    project: process.env.GOOGLE_VERTEX_PROJECT || "voicejanseva",
-    location: process.env.GOOGLE_VERTEX_LOCATION || "us",
-    googleAuthOptions: vertexAuth(),
-  });
-  return provider(process.env.LLM_MODEL || "gemini-3.5-flash");
+  let provider = providers.get(location);
+  if (!provider) {
+    provider = createVertex({
+      project: process.env.GOOGLE_VERTEX_PROJECT || "voicejanseva",
+      location, googleAuthOptions: vertexAuth(),
+    });
+    providers.set(location, provider);
+  }
+  return provider(id);
+}
+
+export function getLanguageModel(overrideModel?: LanguageModel): LanguageModel {
+  return overrideModel ?? vertexModel(primaryLocation(), process.env.LLM_MODEL || "gemini-3.5-flash");
+}
+
+export function getFallbackLanguageModel(primaryModelId: string, overrideFallback?: LanguageModel): LanguageModel | undefined {
+  const location = fallbackLocation();
+  if (location === primaryLocation()) return undefined;
+  return overrideFallback ?? vertexModel(location, primaryModelId);
 }
 
 // Approximate standard text rates per million tokens, excluding cache discounts.
 // https://cloud.google.com/model-garden/pricing
-export function estimateCostUsd(model: string, usage: Partial<LanguageModelUsage>): number {
+export function estimateCostUsd(model: string, usage: Partial<LanguageModelUsage>, location = primaryLocation()): number {
   const input = usage.inputTokens ?? 0;
   const output = usage.outputTokens ?? 0;
   if (model.endsWith("gemini-3.5-flash")) {
-    const global = process.env.GOOGLE_VERTEX_LOCATION === "global";
+    const global = location === "global";
     return (input * (global ? 1.50 : 1.65) + output * (global ? 9 : 9.90)) / 1e6;
   }
   if (model.includes("gemini-2.5-flash-lite")) return (input * 0.10 + output * 0.40) / 1e6;
