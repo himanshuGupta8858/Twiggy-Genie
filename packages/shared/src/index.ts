@@ -72,13 +72,25 @@ export const DishSchema = z.strictObject({
 export type Restaurant = z.infer<typeof RestaurantSchema>;
 export type Dish = z.infer<typeof DishSchema>;
 
+const aliases: Record<Allergen, string[]> = {
+  peanut: ["peanuts", "groundnut", "groundnuts", "moongfali"],
+  tree_nut: ["cashew", "cashews", "almond", "almonds", "walnut", "walnuts", "pistachio", "pistachios", "kaju", "badam"],
+  shellfish: ["shellfishes", "shrimp", "shrimps", "prawn", "prawns", "crab", "crabs", "lobster", "lobsters"],
+  dairy: ["milk", "butter", "ghee", "paneer", "cream", "cheese", "curd", "yogurt", "doodh"],
+  gluten: ["wheat", "maida", "atta"],
+  soy: ["soya", "tofu", "soy sauce"],
+  egg: ["eggs", "anda", "ande"],
+};
+const canonical = new Map<string, Allergen>();
+for (const key of ALLERGEN_VALUES) {
+  for (const alias of [key, ...aliases[key]]) canonical.set(alias, key);
+}
+export const ALLERGEN_TERMS = [...canonical.keys()].sort((a, b) => b.length - a.length);
+
 export function normalizeAllergen(input: string): string {
-  const value = input.trim().toLowerCase();
+  const value = input.trim().toLowerCase().replace(/\s+/g, " ");
   if (/^(?:tree[\s_-]*)?nuts?$/.test(value)) return "tree_nut";
-  if (value === "peanuts") return "peanut";
-  if (value === "eggs") return "egg";
-  if (value === "shellfishes") return "shellfish";
-  return value;
+  return canonical.get(value) ?? value;
 }
 
 const radians = Math.PI / 180;

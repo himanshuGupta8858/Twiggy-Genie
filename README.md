@@ -116,6 +116,8 @@ Tests and browser checks use temporary schemas with offline AI fixtures. The [15
 
 ## Live evaluation results
 
+For a US-only run, set both Vertex locations to `us`. Set `EVAL_STOP_ON_ERROR=true` to abort both workers on a failed chat request and leave the output files untouched. The default evaluation counts request errors in the full run.
+
 **Module 13, local server with US Vertex.** The [full first run](evals/MODULE13.md) passed 24/40 (60%). Twelve intents had provider request errors, four had no matching cart and the grader recorded zero constraint violations. Median agent latency was 5.722 s and p95 was 22.891 s including failures. The run averaged 1.57 tool calls and reported 182,684 tokens (estimated US$0.3266). All six clarification cases returned in 37–89 ms without a model call. The run prompted a refinement to preserve the main ingredient when offering biryani alternatives. Neither unavailable items nor provider errors are excluded from the denominator.
 
 **Render baseline before Module 13.** All 40 supplied intents ran through the deployed API with fresh profiles and the same grader. 35 passed (87.5%), with zero constraint violations and zero request errors. Per-intent agent latency was 5.528 s at p50 and 9.130 s at p95. The run averaged 2.375 tool calls and used 291,188 reported tokens (estimated US$0.5191).
@@ -183,9 +185,9 @@ The [verifier](scripts/verify-deployed.mjs) also accepts `BASE_URL` and defaults
 **Pre-submission checklist**
 
 - [x] Set the deployed URL above and check the homepage from a signed-out browser.
-- [x] Verify the published Module 13 release (`3087f7d`) at that URL. All 16 checks passed.
-- [x] Run typecheck, build, the offline test suite and the browser smoke test for Module 14.
-- [x] Review `git status --short` and run the staged credential scan for Module 14.
+- [x] Verify the published release (`d30d6dc`) at that URL. All 16 live checks and 15 project MCP scenarios passed.
+- [x] Run typecheck, build, the offline test suite and browser smoke checks for that release. All 106 automated tests passed.
+- [x] Review `git status --short` and run the staged credential scan for that release. No ignored files or credential matches appeared in the index.
 
 The Module 14 release (`273b311`) passed 16/16 live checks. A separate multi-turn check then found that a quantity change could reset the checkout address. The [walkthrough](WALKTHROUGH.md#address-regression) reproduces this case. After upgrading, existing carts keep their items and need a fresh preview. Only the newest preview can be approved.
 
@@ -195,7 +197,9 @@ Run `node scripts/check-staged.mjs` to scan the Git index for ignored files and 
 
 Build locally with `docker build -t twiggy-genie:local .`. The image serves the web app, API and MCP together. It listens on `PORT` (default 3001) and provides `GET /api/health`. Supply runtime secrets separately. A container's `localhost` refers to the container itself.
 
-**Render.** Connect a private repository using [Render Blueprints](https://render.com/docs/blueprint-spec) and select [render.yaml](render.yaml). It provisions PostgreSQL, links `DATABASE_URL` and generates `AUTH_SECRET`. Enter the Vertex project and single-line credentials JSON as private values when prompted. Review resource costs before deploying. For external PostgreSQL, replace the database reference with a private connection string and remove the managed database entry.
+**Render Free ($0/month) and Neon Free Postgres.** The [blueprint](render.yaml) runs one free web instance. Supply the existing Neon connection string privately as `DATABASE_URL`. Keep the existing `AUTH_SECRET` on redeploy. New services generate a secret. Enter the Vertex project and single-line credentials JSON privately. Vertex usage is billed separately.
+
+The deployment uses a five-minute UptimeRobot check of [GET /api/health](https://twiggy-genie-2luh.onrender.com/api/health). This can reduce idle time. Free-tier cold starts and database wakes are still possible. The blueprint sets `TRUST_PROXY_HOPS=1` for one trusted proxy. Verify the running service's environment and proxy path separately, especially for an existing service configured outside Blueprints.
 
 **Cloud Run.** In the target Google project, enable Cloud Build, Artifact Registry, Cloud Run and Vertex AI. Give the runtime service account Vertex AI User and access to the two Secret Manager secrets below. Use a reachable PostgreSQL URL with TLS and a stable random signing secret. From a clean checkout containing no local credentials or raw traces, run the [source deployment](https://cloud.google.com/run/docs/deploying-source-code) with the Dockerfile.
 
@@ -207,4 +211,4 @@ gcloud run deploy twiggy-genie --source . --region us-central1 \
   --set-secrets "DATABASE_URL=twiggy-db-url:latest,AUTH_SECRET=twiggy-auth:latest"
 ```
 
-Replace `PROJECT_ID` and configure ingress for the intended clients. Check `/api/health`, the web root and authenticated MCP discovery at the resulting origin. Use a single instance because sessions, simulator timers and SSE fan-out are process-local. Persistent orders recover on restart. The [PostgreSQL client](https://node-postgres.com/features/ssl) reads SSL settings from the connection URL or `PGSSLMODE`. Prefer a verified provider connection string.
+Replace `PROJECT_ID` and configure ingress for the intended clients. Check `/api/health`, the web root and authenticated MCP discovery at the resulting origin. PostgreSQL retains MCP ownership for 24 hours and catches orders up on reads and restart. SSE defaults to local delivery. For multiple processes, enable `ORDER_PUBSUB_PG=true` with a session-capable PostgreSQL connection. The [PostgreSQL client](https://node-postgres.com/features/ssl) reads SSL settings from the connection URL or `PGSSLMODE`. Prefer a verified provider connection string.

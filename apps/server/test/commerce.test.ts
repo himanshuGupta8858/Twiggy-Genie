@@ -8,7 +8,7 @@ import { getUser, verifyToken, type User } from "../src/services/auth.js";
 import { trackOrder } from "../src/services/commerce.js";
 import type * as commerce from "../src/services/commerce.js";
 import { computeCartHash } from "../src/services/guardrails.js";
-import { recoverActiveOrders, stopAllTimers } from "../src/services/orderSimulator.js";
+import { recoverActiveOrders, stopAllTimers, subscribe } from "../src/services/orderSimulator.js";
 
 type Cart = Awaited<ReturnType<typeof commerce.viewCart>>;
 type Preview = Awaited<ReturnType<typeof commerce.previewOrder>>;
@@ -73,6 +73,7 @@ test("health, signup, login, bearer verification, profile defaults and city chan
   assert.equal(user.address, CITY_DEFAULTS.Delhi.address);
   await fails("/auth/signup", undefined, input, 409, "EMAIL_IN_USE");
   await fails("/auth/login", undefined, { email: input.email, password: "incorrect" }, 401, "INVALID_CREDENTIALS");
+  await fails("/auth/login", undefined, { email: "missing@example.com", password: input.password }, 401, "INVALID_CREDENTIALS");
   const login = await json<Session>("/auth/login", undefined, { email: user.email, password: input.password });
   assert.equal(login.user.id, user.id);
   await fails("/profile", token + "x", undefined, 401, "UNAUTHORIZED");
@@ -99,6 +100,7 @@ test("password salts differ and signed tokens expire after seven days", async (t
     "SELECT password_hash FROM users WHERE id = ANY($1::uuid[])", [accounts.map((a) => a.user.id)],
   );
   assert.equal(rows.length, 2);
+  assert.ok(rows.every(row => /^[a-f0-9]{32}:[a-f0-9]{128}$/.test(row.password_hash)));
   assert.ok(rows.every((row) => !row.password_hash.includes(input.password)));
   assert.notEqual(rows[0]!.password_hash.split(":")[0], rows[1]!.password_hash.split(":")[0]);
   const { user, token } = accounts[0]!;
@@ -393,6 +395,66 @@ test("recovery, order SSE, persisted lifecycle and delivered cancellation refusa
   } finally {
     await stream.close();
   }
+});
+
+test("missed deadlines catch up once across concurrent reads, cancellation and restart", async t => {
+  const previous = process.env.ORDER_STEP_MS;
+  process.env.ORDER_STEP_MS = "10000";
+  t.after(() => { process.env.ORDER_STEP_MS = previous; });
+  const { token } = await evaluate();
+  const order = await checkout(token);
+  await stopAllTimers();
+  const path = "/orders/" + order.id;
+  const age = (id: string, seconds: number) => pool.query(
+    `UPDATE orders SET updated_at = now() - $2 * interval '1 second',
+       status_history = jsonb_set(status_history, '{-1,at}', to_jsonb(now() - $2 * interval '1 second'))
+     WHERE id = $1`, [id, seconds]);
+  await age(order.id, 25);
+  const [tracked, listed] = await Promise.all([json<Order>(path, token), json<{ orders: Order[] }>("/orders", token)]);
+  assert.equal(tracked.status, "PREPARING");
+  assert.deepEqual(tracked.status_history, listed.orders[0]!.status_history);
+  assert.deepEqual(tracked.status_history.map(h => h.status), ["PLACED", "ACCEPTED", "PREPARING"]);
+  const start = Date.parse(tracked.status_history[0]!.at);
+  assert.deepEqual(tracked.status_history.map(h => Date.parse(h.at) - start), [0, 10000, 20000]);
+  await json(path + "/cancel", token, {});
+  await age(order.id, 60);
+  const late = await checkout(token);
+  await stopAllTimers();
+  await age(late.id, 35);
+  await fails("/orders/" + late.id + "/cancel", token, {}, 409, "ORDER_NOT_CANCELLABLE");
+  await age(late.id, 15);
+  await recoverActiveOrders();
+  assert.equal((await json<Order>(path, token)).status, "CANCELLED");
+  const final = await json<Order>("/orders/" + late.id, token);
+  assert.deepEqual(final.status_history.map(h => h.status),
+    ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]);
+});
+
+test("optional PG listener receives a peer notification, ignores local echoes and tears down", async t => {
+  const previous = process.env.ORDER_PUBSUB_PG;
+  const step = process.env.ORDER_STEP_MS;
+  process.env.ORDER_PUBSUB_PG = "true";
+  process.env.ORDER_STEP_MS = "60000";
+  t.after(async () => {
+    await stopAllTimers();
+    if (previous === undefined) delete process.env.ORDER_PUBSUB_PG;
+    else process.env.ORDER_PUBSUB_PG = previous;
+    process.env.ORDER_STEP_MS = step;
+  });
+  await recoverActiveOrders();
+  const { token, user_id } = await evaluate();
+  const received: string[] = [];
+  const unsubscribe = subscribe(user_id, o => received.push(o.status));
+  t.after(() => { unsubscribe(); });
+  const order = await checkout(token);
+  const peer = JSON.stringify({ source: "peer", id: order.id, first: 1, last: 1 });
+  await pool.query("SELECT pg_notify('twiggy_order_events', $1)", [peer]);
+  for (let i = 0; i < 100 && received.length < 2; i++) await wait(10);
+  assert.deepEqual(received, ["PLACED", "PLACED"]);
+  await stopAllTimers();
+  await pool.query("SELECT pg_notify('twiggy_order_events', $1)", [peer]);
+  await wait(40);
+  assert.equal(received.length, 2);
 });
 
 test("server restart preserves catalog edits and resumes an out-for-delivery order", async () => {

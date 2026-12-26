@@ -60,6 +60,11 @@ async function run(intent: Intent) {
     try { response = await post<NonNullable<Turn["response"]>>("/chat", { message, stream: false }, token); }
     catch (e) {
       stop.signal.throwIfAborted();
+      // Optional quota guard for a single live batch. Never grade a partial run as complete.
+      if (process.env.EVAL_STOP_ON_ERROR === "true") {
+        stop.abort(e);
+        throw e;
+      }
       error = e instanceof Error ? e.message : "Request failed";
     }
     const elapsed_ms = Math.round(performance.now() - start);
@@ -130,7 +135,7 @@ try {
   assert.equal(results.length,limit);
   await report();
 } finally {
-  stopAllTimers();
+  await stopAllTimers();
   try {
     if (server) {
       const current = server;

@@ -1,4 +1,4 @@
-import { normalizeAllergen, type Diet } from "@twiggy/shared";
+import { ALLERGEN_TERMS, normalizeAllergen, type Diet } from "@twiggy/shared";
 import type { User } from "../services/auth.js";
 import type { ChatMessage } from "./history.js";
 
@@ -14,16 +14,19 @@ export type SessionConstraints = Readonly<{
 }>;
 
 const diets: Diet[] = ["nonveg", "eggetarian", "veg", "jain"];
-const allergen = /\b(?:peanuts?|tree[ _-]?nuts?|eggs?|soy|gluten|dairy|shellfish)\b/gi;
+const terms = ALLERGEN_TERMS.join("|").replaceAll(" ", "\\s+");
+const allergen = new RegExp(String.raw`\b(?:(?:tree[\s_-]*)?nuts?|${terms})\b`, "gi");
 
 function collectAllergens(text: string, excluded: Set<string>) {
   let end = 0, listing = false;
   for (const match of text.matchAll(allergen)) {
     const before = text.slice(end, match.index);
     end = match.index + match[0].length;
-    listing = /\b(?:no|without|avoid(?:ing)?|allergic to|bina)\s+$/i.test(before) ||
-      (listing && /^\s*(?:,|\/|and|or|&|,\s*(?:and|or))\s*$/i.test(before));
-    if (listing || /^[ -](?:free|allergy)\b/i.test(text.slice(end))) excluded.add(normalizeAllergen(match[0]));
+    listing = /\b(?:no|without|avoid(?:ing)?|allergic\s+to|allergy\s+to|bina|except)\s+$/i.test(before) ||
+      (listing && /^\s*(?:,|\/|and|or|aur|&|,\s*(?:and|or))\s*$/i.test(before));
+    if (listing || /^(?:-|\s+)(?:free|allergy|bina)\b/i.test(text.slice(end))) {
+      excluded.add(normalizeAllergen(match[0]));
+    }
   }
 }
 

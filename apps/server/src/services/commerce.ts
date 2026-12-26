@@ -6,7 +6,7 @@ import { AppError } from "../errors.js";
 import type { User } from "./auth.js";
 import { assertSafe, emptyCart, lockCart, readCart } from "./cart.js";
 import { assertRestaurantOpen, computeCartHash, HIGH_VALUE_THRESHOLD } from "./guardrails.js";
-import { activeStatuses, publishOrder, transition } from "./orderSimulator.js";
+import { activeStatuses, publishOrder, syncOrderStage } from "./orderSimulator.js";
 import { orderView, type Order } from "./orders.js";
 
 export { searchRestaurants, getRestaurantMenu } from "./catalog.js";
@@ -117,26 +117,25 @@ export async function listOrders(user: User) {
   const { rows } = await pool.query<Order>(
     "SELECT * FROM orders WHERE user_id = $1 ORDER BY created_at DESC, id DESC", [user.id],
   );
-  return rows.map(orderView);
+  return Promise.all(rows.map(async order =>
+    orderView(activeStatuses.includes(order.status) ? await syncOrderStage(order) : order)));
 }
 
 export async function trackOrder(user: User, orderId?: string) {
   const { rows } = await pool.query<Order>(
     `SELECT * FROM orders WHERE user_id = $1 AND
       (CASE WHEN $2::text IS NULL THEN status = ANY($3::text[]) ELSE id = $2 END)
-     ORDER BY created_at DESC, id DESC LIMIT 1`, [user.id, orderId, activeStatuses],
+     ORDER BY created_at DESC, id DESC`, [user.id, orderId, activeStatuses],
   );
-  if (!rows[0]) throw new AppError(404, "ORDER_NOT_FOUND", "Order not found.");
-  return orderView(rows[0]);
+  for (const row of rows) {
+    const current = activeStatuses.includes(row.status) ? await syncOrderStage(row) : row;
+    if (orderId !== undefined || activeStatuses.includes(current.status)) return orderView(current);
+  }
+  throw new AppError(404, "ORDER_NOT_FOUND", "Order not found.");
 }
 
 export async function cancelOrder(user: User, orderId: string, reason?: string) {
   const note = z.string().trim().max(1000).optional().parse(reason);
-  const order = await transition(user.id, orderId, ["PLACED", "ACCEPTED", "PREPARING"], "CANCELLED", note);
-  if (!order) {
-    await trackOrder(user, orderId); // Preserve a scoped 404 for unknown and foreign orders.
-    throw new AppError(409, "ORDER_NOT_CANCELLABLE", "This order can no longer be cancelled.");
-  }
-  publishOrder(order);
+  const order = await syncOrderStage({ id: orderId, user_id: user.id }, { reason: note });
   return orderView(order);
 }

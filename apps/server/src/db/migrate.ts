@@ -22,6 +22,16 @@ export async function ensureSchema(): Promise<void> {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      CREATE TABLE IF NOT EXISTS mcp_sessions (
+        id TEXT PRIMARY KEY,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS mcp_sessions_user_idx ON mcp_sessions (user_id);
+      CREATE INDEX IF NOT EXISTS mcp_sessions_expiry_idx ON mcp_sessions (expires_at);
+
       CREATE TABLE IF NOT EXISTS restaurants (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,

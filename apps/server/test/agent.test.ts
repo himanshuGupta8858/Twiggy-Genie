@@ -415,6 +415,35 @@ test("follow-up dessert cannot bypass a vegetarian request or a chat-only dairy 
   guarded(await ask(profile, "review my cart", preview, "Please remove the custard."), "ALLERGEN_VIOLATION");
 });
 
+test("ingredient names only restrict exclusions, including compound Hinglish edits", async () => {
+  const { profile } = await account({ diet: "nonveg" });
+  const restrictions = (message: string) => extraRestrictions(message, profile, []);
+  assert.deepEqual(restrictions("order paneer biryani with butter, tofu and prawns").allergens, []);
+  assert.deepEqual(restrictions("anything except soy sauce and atta, no prawns").allergens,
+    ["soy", "gluten", "shellfish"]);
+  const edits = restrictions("kaju bina, bina doodh aur anda, kam teekha, 350 ke andar");
+  assert.deepEqual(edits.allergens, ["tree_nut", "dairy", "egg"]);
+  assert.equal(edits.max_price, 350);
+  assert.equal(edits.max_spice, 2);
+  assert.deepEqual(restrictions("moongfali allergy, avoid almonds, without cheese").allergens,
+    ["peanut", "tree_nut", "dairy"]);
+});
+
+test("chat-only synonym exclusions block real dish adds on follow-up", async () => {
+  for (const [text, city, restaurant, dish] of [
+    ["no groundnuts", "Bengaluru", "R001", "D0010"],
+    ["allergic to shrimp", "Chennai", "R048", "D1179"],
+    ["bina kaju", "Mumbai", "R068", "D1689"],
+    ["dairy-free", "Mumbai", "R068", "D1689"],
+  ] as const) {
+    const { profile } = await account({ diet: "nonveg", city });
+    await ask(profile, text, "Which meal?");
+    const turn = await ask(profile, "Add my usual lunch", menu(restaurant), add(dish), "That dish is unsafe.");
+    guarded(turn, "ALLERGEN_VIOLATION");
+    assert.deepEqual(turn.cart.items, []);
+  }
+});
+
 test("diet permissions respect the profile and exclusions accumulate from user turns alone", async () => {
   const { profile } = await account({ diet: "eggetarian", allergens: ["peanut"] });
   const history = [

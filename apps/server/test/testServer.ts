@@ -33,7 +33,7 @@ export async function listen() {
 }
 
 export async function closeServer() {
-  stopAllTimers();
+  await stopAllTimers();
   await closeAllMcpSessions();
   const active = server;
   if (!active) return;

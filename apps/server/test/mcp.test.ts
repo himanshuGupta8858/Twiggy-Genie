@@ -5,7 +5,7 @@ import { connect, evalToken, type Args, type Tool } from "./mcpClient.js";
 import { api } from "./testServer.js";
 import { pool } from "../src/db/connection.js";
 import * as schemas from "../src/mcp/schemas.js";
-import { closeAllMcpSessions } from "../src/mcp/transport.js";
+import { closeAllMcpSessions, disconnectMcpTransports } from "../src/mcp/transport.js";
 
 const fields: Record<Tool, string[]> = {
   search_restaurants: [
@@ -86,6 +86,36 @@ test("stateful POST, GET and DELETE enforce ownership and terminated sessions re
     const response = await raw(owner.token, owner.session, method);
     assert.equal(response.status, 404);
     await response.body?.cancel();
+  }
+});
+
+test("a lost transport preserves MCP ownership, last access and cart until explicit DELETE", async () => {
+  const owner = await connect();
+  await owner.call("add_to_cart", { dish_id: "D0005", quantity: 1 });
+  await disconnectMcpTransports();
+  const other = await evalToken();
+  for (const method of ["POST", "GET", "DELETE"]) {
+    const response = await raw(other, owner.session, method);
+    assert.equal(response.status, 403);
+    assert.equal((await response.json() as { error: { code: string } }).error.code, "SESSION_FORBIDDEN");
+  }
+  const before = await pool.query("SELECT * FROM mcp_sessions WHERE id = $1", [owner.session]);
+  assert.equal(+before.rows[0].expires_at - +before.rows[0].created_at, 86_400_000);
+  assert.equal((await owner.call("view_cart")).items[0]?.dish_id, "D0005");
+  const after = await pool.query("SELECT last_seen_at FROM mcp_sessions WHERE id = $1", [owner.session]);
+  assert.ok(after.rows[0].last_seen_at > before.rows[0].last_seen_at);
+  await owner.transport.terminateSession();
+  assert.equal((await pool.query("SELECT 1 FROM mcp_sessions WHERE id = $1", [owner.session])).rowCount, 0);
+  const gone = await raw(owner.token, owner.session);
+  assert.equal(gone.status, 404);
+  assert.equal((await gone.json() as { error: { code: string } }).error.code, "SESSION_NOT_FOUND");
+});
+
+test("expiry or deletion on another instance invalidates even a cached transport", async () => {
+  for (const sql of ["UPDATE mcp_sessions SET expires_at = NOW()", "DELETE FROM mcp_sessions"]) {
+    const owner = await connect();
+    await pool.query(sql + " WHERE id = $1", [owner.session]);
+    assert.equal((await raw(owner.token, owner.session)).status, 404);
   }
 });
 

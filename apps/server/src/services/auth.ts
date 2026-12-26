@@ -1,4 +1,5 @@
-import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import { AllergenSchema, CITY_DEFAULTS, CitySchema, DietSchema, normalizeAllergen } from "@twiggy/shared";
 import { z } from "zod";
 import { pool } from "../db/connection.js";
@@ -74,9 +75,12 @@ export async function getUser(id: string): Promise<User | undefined> {
   return (await pool.query<User>(`SELECT ${userColumns} FROM users WHERE id = $1`, [id])).rows[0];
 }
 
-function hashPassword(password: string) {
+const deriveKey = promisify(scrypt);
+
+async function hashPassword(password: string) {
   const salt = randomBytes(16).toString("hex");
-  return `${salt}:${scryptSync(password, salt, 64).toString("hex")}`;
+  const key = await deriveKey(password, salt, 64) as Buffer;
+  return `${salt}:${key.toString("hex")}`;
 }
 
 async function createUser(input: z.infer<typeof evalInput>, name: string, email: string | null, hash: string | null) {
@@ -100,7 +104,7 @@ async function createUser(input: z.infer<typeof evalInput>, name: string, email:
 
 export async function signup(body: unknown) {
   const input = signupInput.parse(body);
-  return createUser(input, input.name, input.email, hashPassword(input.password));
+  return createUser(input, input.name, input.email, await hashPassword(input.password));
 }
 
 export async function createEvalToken(body: unknown) {
@@ -116,7 +120,7 @@ export async function login(body: unknown) {
   const record = result.rows[0];
   // Run the same costly password check for an unknown email.
   const [salt, hex] = record?.password_hash?.split(":") ?? [];
-  const key = scryptSync(password, salt ?? "0".repeat(32), 64);
+  const key = await deriveKey(password, salt ?? "0".repeat(32), 64) as Buffer;
   const expected = Buffer.from(hex ?? "0".repeat(128), "hex");
   if (expected.length !== key.length || !timingSafeEqual(key, expected) || !record) {
     throw new AppError(401, "INVALID_CREDENTIALS", "Incorrect email or password.");

@@ -3,7 +3,7 @@ import { createApp } from "./app.js";
 import { pool } from "./db/connection.js";
 import { ensureSchema } from "./db/migrate.js";
 import { seedDatabase } from "./db/seed.js";
-import { closeAllMcpSessions } from "./mcp/transport.js";
+import { disconnectMcpTransports } from "./mcp/transport.js";
 import { authSecret } from "./services/auth.js";
 import { recoverActiveOrders, stopAllTimers } from "./services/orderSimulator.js";
 
@@ -24,14 +24,14 @@ if (import.meta.main) {
     const address = server.address();
     console.log("Twiggy API listening on port", typeof address === "object" && address?.port);
     const shutdown = () => {
-      stopAllTimers();
-      server.close(() => void closeAllMcpSessions().finally(() => pool.end()));
+      const stopping = stopAllTimers();
+      server.close(() => void Promise.all([stopping, disconnectMcpTransports()]).finally(() => pool.end()));
       server.closeAllConnections();
     };
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
   } catch (error) {
-    stopAllTimers();
+    await stopAllTimers();
     await pool.end();
     throw error;
   }
