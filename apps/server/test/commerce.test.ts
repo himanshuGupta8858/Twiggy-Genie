@@ -368,18 +368,27 @@ test("per-user SSE ignores another user's order and reports placement and cancel
   }
 });
 
-test("recovery, order SSE, persisted lifecycle and delivered cancellation refusal", async () => {
+test("recovery, order SSE, persisted lifecycle and delivered cancellation refusal", async t => {
+  const step = process.env.ORDER_STEP_MS;
+  t.after(() => { process.env.ORDER_STEP_MS = step; });
   const { token, user_id } = await evaluate();
   const order = await checkout(token);
-  stopAllTimers();
+  await stopAllTimers();
   const path = `/orders/${order.id}`;
   assert.equal((await trackOrder((await getUser(user_id))!)).id, order.id);
   const stream = await events(path + "/stream", token);
   const lifecycle = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
   try {
+    // The first event is the current snapshot. Read it before accelerating
+    // time so a slow HTTP handshake cannot consume the first stage.
+    const initial = await stream.next();
+    assert.equal(initial.order_id, order.id);
+    assert.equal(initial.status, "PLACED");
+    await stopAllTimers();
+    process.env.ORDER_STEP_MS = "200";
     await recoverActiveOrders();
     await recoverActiveOrders();
-    for (const status of lifecycle) {
+    for (const status of lifecycle.slice(1)) {
       const event = await stream.next();
       assert.equal(event.order_id, order.id);
       assert.equal(event.status, status);
@@ -416,7 +425,17 @@ test("missed deadlines catch up once across concurrent reads, cancellation and r
   assert.deepEqual(tracked.status_history.map(h => h.status), ["PLACED", "ACCEPTED", "PREPARING"]);
   const start = Date.parse(tracked.status_history[0]!.at);
   assert.deepEqual(tracked.status_history.map(h => Date.parse(h.at) - start), [0, 10000, 20000]);
-  await json(path + "/cancel", token, {});
+  const delayed = await events(path + "/stream", token);
+  try {
+    // A late subscriber gets the current snapshot, then only new transitions.
+    const snapshot = await delayed.next();
+    assert.equal(snapshot.order_id, order.id);
+    assert.equal(snapshot.status, "PREPARING");
+    await json(path + "/cancel", token, {});
+    assert.equal((await delayed.next()).status, "CANCELLED");
+  } finally {
+    await delayed.close();
+  }
   await age(order.id, 60);
   const late = await checkout(token);
   await stopAllTimers();
@@ -457,12 +476,15 @@ test("optional PG listener receives a peer notification, ignores local echoes an
   assert.equal(received.length, 2);
 });
 
-test("server restart preserves catalog edits and resumes an out-for-delivery order", async () => {
+test("server restart preserves catalog edits and resumes an out-for-delivery order", async t => {
+  const step = process.env.ORDER_STEP_MS;
+  t.after(() => { process.env.ORDER_STEP_MS = step; });
   const { token } = await evaluate();
   const order = await checkout(token);
   await closeServer();
   await pool.query("UPDATE restaurants SET name = 'Existing catalog entry' WHERE id = 'R001'");
   await pool.query("UPDATE orders SET status = 'OUT_FOR_DELIVERY' WHERE id = $1", [order.id]);
+  process.env.ORDER_STEP_MS = "200";
   await listen();
   const menu = await json<Menu>("/restaurants/R001/menu", token);
   assert.equal(menu.restaurant.name, "Existing catalog entry");

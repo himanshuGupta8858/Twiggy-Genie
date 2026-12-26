@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CITY_DEFAULTS } from "@twiggy/shared";
+import { CITY_DEFAULTS, CITY_VALUES } from "@twiggy/shared";
 import { loadCatalog } from "../src/db/catalog.js";
 import { connect } from "./mcpClient.js";
 import { mock } from "./mockModel.js";
@@ -9,13 +9,45 @@ import { createEvalToken } from "../src/services/auth.js";
 import { runAgentTurn } from "../src/agent/runner.js";
 import { lastPreview } from "../src/agent/approval.js";
 
-const { restaurants } = await loadCatalog();
+const { restaurants, dishes } = await loadCatalog();
 const line = (dish_id: string, quantity = 1) => ({ dish_id, quantity });
 async function rejectAllergen(id: string, allergen: string, city: string) {
   const { call, fails } = await connect("nonveg", [allergen], city);
   await fails("add_to_cart", line(id), "ALLERGEN_VIOLATION");
   assert.deepEqual((await call("view_cart")).items, []);
 }
+
+test("MCP matches the source catalog across all six cities, 120 restaurants and 3,000 dishes", async () => {
+  const visited = new Set<string>();
+  for (const city of CITY_VALUES) {
+    const { call } = await connect("veg", ["groundnuts", "kaju"], city);
+    const local = restaurants.filter(r => r.city === city);
+    const found = await call("search_restaurants");
+    assert.deepEqual(found.restaurants.map(r => r.id).sort(), local.filter(r => r.is_open).map(r => r.id).sort());
+    for (const restaurant of local) {
+      const expected = dishes.filter(d => d.restaurant_id === restaurant.id);
+      const menu = await call("get_menu", { restaurant_id: restaurant.id });
+      assert.equal(menu.restaurant.is_open, restaurant.is_open);
+      assert.deepEqual(menu.dishes.map(d => d.id).sort(), expected.map(d => d.id).sort());
+      const safe = expected.filter(d => d.veg_type === "veg" &&
+        !d.allergens.includes("peanut") && !d.allergens.includes("tree_nut"));
+      const allowed = new Set(safe.map(d => d.id));
+      for (const dish of menu.dishes) {
+        visited.add(dish.id);
+        assert.equal(dish.is_safe_for_user, allowed.has(dish.id), dish.id);
+        assert.equal(dish.safety_violations.length === 0, allowed.has(dish.id), dish.id);
+        assert.equal(dish.estimated_eta_minutes, dish.prep_minutes + menu.restaurant.eta_minutes, dish.id);
+      }
+      if (restaurant.is_open) {
+        const entry = found.restaurants.find(r => r.id === restaurant.id)!;
+        assert.equal(entry.safe_dish_count, allowed.size, restaurant.id);
+        assert.equal(entry.matching_dishes.length, Math.min(3, allowed.size));
+        assert.ok(entry.matching_dishes.every(d => allowed.has(d.id)));
+      }
+    }
+  }
+  assert.equal(visited.size, 3000);
+});
 
 test("Trap 01 · shellfish in Prawn Curry", () => rejectAllergen("D1179","shellfish","Chennai"));
 test("profile aliases block catalog allergens through authenticated MCP", async () => {

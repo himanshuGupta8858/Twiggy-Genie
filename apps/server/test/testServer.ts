@@ -14,7 +14,9 @@ let server: Server | undefined;
 export let api: string;
 
 before(async () => {
-  process.env.ORDER_STEP_MS = "60";
+  // Use the production interval during checkout. Lifecycle tests accelerate
+  // only after a listener is connected or a restart fixture is in place.
+  process.env.ORDER_STEP_MS = "8000";
   process.env.DISABLE_EXTERNAL_WEATHER = "true";
   process.env.AUTH_SECRET = randomBytes(32).toString("base64url");
   // Restrict all pool connections to this suite's schema, even during boot recovery.
