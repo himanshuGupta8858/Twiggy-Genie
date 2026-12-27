@@ -10,7 +10,7 @@ Twiggy is a food ordering demo for six Indian cities. The same PostgreSQL catalo
 - **Commerce API** under `/api` handles accounts, profiles, menus, carts, order previews, placement, tracking, cancellation and group links.
 - **Remote MCP** at `/mcp` exposes eight tools over Streamable HTTP. An MCP client can use the commerce functions without configuring a model on the server.
 
-[Test login](#test-login-and-judge-access) · [Feature status](#feature-status) · [Local setup](#quickstart) · [AI usage log](#ai-usage-log) · [Architecture](ARCHITECTURE.md) · [Evaluation results](evals/FINAL_EVAL.md)
+[Test login](#test-login-and-judge-access) · [Feature status](#feature-status) · [Local setup](#quickstart) · [AI usage log](#ai-usage-log) · [Architecture](ARCHITECTURE.md) · [Evaluation results](evals/LATENCY.md)
 
 ## Test login and judge access
 
@@ -29,7 +29,7 @@ For a reusable login, choose **Sign Up**, create a test account and use **Sign I
 | M3 · Remote MCP | Verified with SDK and Inspector | [Connect over Streamable HTTP](#connect-an-mcp-client) and discover all eight authenticated tools. |
 | M4 · Genie | Tested live | Try “make it two” with an empty cart, then with one dish. An address or quantity edit requires a fresh preview before approval. |
 | M5 · Guardrails | Tested in code and live | The server checks diet, allergens, open status and confirmation validity. See the [15 project test cases](apps/server/test/hidden_traps.test.ts) for budget and merchant-text checks. |
-| M6 · Evaluations | 40 intents run | [35 passed](evals/FINAL_EVAL.md), with zero measured constraint violations and zero request errors. The five inventory misses count as failures. |
+| M6 · Evaluations | 40 intents run | [35 passed](evals/LATENCY.md), with zero measured constraint violations and zero request errors. The five inventory misses count as failures. |
 | G1 · Streaming and tool trace | Implemented | Expand the tool calls while reviewing a chat response. |
 | G2 · Preference memory | Implemented | Genie derives preferences from the user's last 20 non-cancelled orders. A fresh sandbox starts without history. |
 | G3 · Live tracking | Implemented | Order milestones appear in chat via server-sent events (SSE). |
@@ -154,6 +154,12 @@ Tests and browser checks use temporary schemas with offline AI fixtures. The [15
 
 ## Live evaluation results
 
+**Latest [40-intent benchmark](evals/LATENCY.md) · 35/40 passed (87.5%)** with zero request errors and zero measured constraint violations. The local HTTP server at [`7448ac3`](https://github.com/himanshuGupta8858/Twiggy-Genie/commit/7448ac3b4ba32b38f6dbba748b6b8e8f743841da) used live US Vertex Gemini 3.5 Flash with two workers and fallback disabled. Median latency was **1.627 s** and P95 was **4.837 s** per intent. The run averaged 2.13 tool calls and used 136,650 reported tokens at an estimated US$0.241915.
+
+Genie can fetch matching dishes through MCP before Gemini selects an item. The server then renders the verified preview. An unambiguous quantity change or checkout approval can skip Gemini entirely. In this run 39 of 40 intents were faster than in the previous run, with the same five inventory misses. Provider and network conditions vary. The hosted app can take longer.
+
+### Earlier evaluations
+
 **Module 16 · [35/40 (87.5%)](evals/FINAL_EVAL.md)** with zero request errors and zero constraint violations. At `2026-12-26T14:46:19.321Z` the local server ran commit `1676ee64c70eff8e3ebaa8c52ad287eac25925f5` against live US Vertex Gemini 3.5 Flash using two workers and 40 fresh profiles. Median latency was 12.028 s and p95 was 23.148 s per intent. The run averaged 2.38 tool calls and reported 320,512 tokens (estimated US$0.563940). All five misses stayed in the denominator. The open catalog had no matching paneer biryani in Pune, chicken biryani in Delhi or Pune, or dessert at ₹150 or less from a Desserts restaurant in Mumbai or Hyderabad.
 
 The historical [35/40 run](evals/RESULTS.md) was recorded at `2026-12-24T20:12:42.576Z` and first committed in `9fecab93f4db278779a35205ce62d70bf1858b12`. The report does not identify the exact working tree used for that run.
@@ -197,7 +203,7 @@ The server reads limits at startup. Defaults are in [the environment template](.
 
 | Control | Default | Scope |
 | --- | ---: | --- |
-| `GOOGLE_VERTEX_LOCATION` and `GOOGLE_VERTEX_FALLBACK_LOCATION` | `us` and `global` | One retry for a transient provider failure before any text or tool call. The retry sends the same chat context to the fallback location. Set both to `us` to keep requests in the US. |
+| `GOOGLE_VERTEX_LOCATION` and `GOOGLE_VERTEX_FALLBACK_LOCATION` | `us` and `global` | One retry for a transient provider failure before any model text or model-initiated tool call. The retry reuses the same chat context and any prefetched menu samples. Set both to `us` to keep requests in the US. |
 | `API_RPM` and `MCP_RPM` | 600 each | Independent per-IP minute windows. Health checks bypass both. |
 | `AUTH_RPM` and `EVAL_TOKEN_RPM` | 30 and 90 | Login and signup share one IP limit. The judge token route has its own. |
 | `CHAT_IP_RPM` and `CHAT_USER_RPM` | 90 and 15 | Both apply to new chat turns, including streaming. |
@@ -229,6 +235,7 @@ The [verifier](scripts/verify-deployed.mjs) also accepts `BASE_URL` and defaults
 - [x] Set the deployed URL above and check the homepage from a signed-out browser.
 - [x] Check the deployed app with the live verifier (16/16) and the project's MCP scenarios (15/15). A separate five-turn conversation placed exactly one approved simulated order after quantity and address edits.
 - [x] Verify [`c750cf5`](https://github.com/himanshuGupta8858/Twiggy-Genie/commit/c750cf545c68abf752cf42f4a6c4a4df6e604dc3) locally. Typecheck, production build, 116 automated tests, two database checks and seven browser groups passed. The [40-intent evaluation](evals/FINAL_EVAL.md) identifies its own measured commit.
+- [x] Verify the latency update at `7448ac3`. Typecheck, build, 122 automated tests, both database checks, seven browser groups, MCP Inspector and three-process recovery passed.
 - [x] Review tracked files and scan reachable Git history for common credential patterns. The scan found no matches.
 
 The Module 14 release (`273b311`) passed 16/16 live checks. A separate multi-turn check then found that a quantity change could reset the checkout address. The [walkthrough](WALKTHROUGH.md#address-regression) reproduces this case. After upgrading, existing carts keep their items and need a fresh preview. Only the newest preview can be approved.
