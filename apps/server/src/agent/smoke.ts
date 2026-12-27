@@ -47,7 +47,8 @@ try {
   console.log("Usage", JSON.stringify(result.usage));
   console.log("Latency (ms)", result.latency_ms);
   const preview = lastPreview(result.tool_calls);
-  if (!modelText.trim() || !preview || preview.total >= 300 || preview.estimated_eta_minutes > 30 || !preview.items.length ||
+  // Gemini may return only a tool call. The server renders the verified preview.
+  if (!result.usage.totalTokens || !result.reply.trim() || !preview || preview.total >= 300 || preview.estimated_eta_minutes > 30 || !preview.items.length ||
       preview.items.some(i => i.veg_type !== "veg" || i.allergens.includes("peanut") || i.spice_level < 4) ||
       result.order || preview.delivery_address !== profile.address) {
     throw new AppError(500, "SMOKE_FAILED", "No matching safe, unplaced preview.");

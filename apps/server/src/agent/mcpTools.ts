@@ -304,6 +304,30 @@ function makeBridge(client: Client, descriptions: Map<string, string | undefined
   };
   return {
     tools, calls, invalid, clarification, emptySearchReply, get cart() { return cart; }, get order() { return order; },
+    async lookup(filters: z.input<typeof schema.searchInput>) {
+      const args = schema.searchInput.parse(filters);
+      await execute(randomUUID(), "search_restaurants", args);
+      const search = calls.at(-1)!;
+      if (search.isError) return;
+      const { restaurants } = search.result as z.infer<typeof schema.searchOutput>;
+      // A profile-safe result can still conflict with restrictions stated in chat.
+      const eligible = restaurants.filter(r => r.is_open).map(r => {
+        const safe = r.sample_safe_dishes.filter(d => d.is_safe_for_user && !getDishSafetyViolations(d, constraints).length);
+        return { ...r, sample_safe_dishes: safe, matching_safe_dish_count: safe.length };
+      }).filter(r => r.sample_safe_dishes.length);
+      return catalogForModel("search_restaurants", { city: search.result.city, total_matches: eligible.length, restaurants: eligible });
+    },
+    async confirm() {
+      if (!approval.pending || !approval.canPlace) throw new Error("Missing approval.");
+      await execute(randomUUID(), "place_order", {
+        confirmation_id: approval.pending.confirmation_id,
+        ...(approval.needsSecond && { confirm_high_value: true }),
+      });
+    },
+    async setQuantity(quantity: number) {
+      if (cart.items.length !== 1) throw new Error("Ambiguous cart edit.");
+      await execute(randomUUID(), "add_to_cart", { dish_id: cart.items[0]!.dish_id, quantity, mode: "set" });
+    },
     async ensurePreview() {
       const last = calls.findLast(c => c.name === "preview_order" ||
         (!c.isError && ["place_order", "add_to_cart"].includes(c.name)));

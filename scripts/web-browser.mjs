@@ -5,28 +5,21 @@ import { chromium } from "playwright-core";
 import { MockLanguageModelV4 } from "ai/test";
 import { simulateReadableStream } from "ai";
 
-export function chatModel(pool) {
+export function chatModel() {
   const steps = [
     "**Chaliye**, aapke liye kuch dekhte hain. CONF-DEMO-0001",
     "Which cuisine would you prefer?",
-    ["preview_order", {}], "Here's your cart.", "I kept your cart unchanged.",
-    ["search_restaurants", { query: "Mysore Masala Dosa" }],
-    ["add_to_cart", { dish_id: "D0001", quantity: 1 }], ["preview_order", {}],
-    "I've found a **Mysore Masala Dosa** for you.",
-    ["place_order", { confirm_high_value: true }], "Your order is on its way.",
+    ["preview_order", {}], "I kept your cart unchanged.",
+    ["add_to_cart", { dish_id: "D0001", quantity: 1 }],
     ["add_to_cart", { dish_id: "D0010", quantity: 1 }], "This dish contains peanut.",
     ["add_to_cart", { dish_id: "D0005", quantity: 1 }], ["preview_order", {}],
-    "Here is the preview.", ["place_order", {}], "Your order was placed.",
+    "Here is the preview.",
   ];
   let count = 0;
   return new MockLanguageModelV4({ doStream: async () => {
     const step = steps[count++];
     assert.ok(step, "Unexpected chat step");
     const tool = Array.isArray(step);
-    if (tool && step[0] === "place_order") {
-      const { rows } = await pool.query("SELECT id FROM order_confirmations WHERE used_at IS NULL ORDER BY expires_at DESC LIMIT 1");
-      step[1].confirmation_id = rows[0].id;
-    }
     const chunks = tool ? [{ type: "tool-call", toolName: step[0], toolCallId: "tool-" + count,
       input: JSON.stringify(step[1]) }] : [
       { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: step.slice(0,6) },

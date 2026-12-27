@@ -66,7 +66,7 @@ try {
   if (process.argv.includes("--browser")) {
     // Exercise the same compiled app and database with a scripted model, never Vertex credentials.
     const { runBrowser, chatModel } = await import("./web-browser.mjs");
-    const server = createApp(chatModel(pool)).listen(0, "127.0.0.1");
+    const server = createApp(chatModel()).listen(0, "127.0.0.1");
     servers.push(server);
     await once(server, "listening");
     await runBrowser(origin(server));

@@ -4,7 +4,8 @@ import { test, type TestContext } from "node:test";
 import { mock, type Step } from "./mockModel.js";
 import { APICallError, simulateReadableStream } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { lastPreview } from "../src/agent/approval.js";
+import { approvalFor, lastPreview } from "../src/agent/approval.js";
+import { withMcpTools } from "../src/agent/mcpTools.js";
 import { getChatHistory, saveTurn } from "../src/agent/history.js";
 import { estimateCostUsd, getFallbackLanguageModel, getLanguageModel } from "../src/agent/llm.js";
 import { extraRestrictions } from "../src/agent/constraints.js";
@@ -28,6 +29,22 @@ const place = (confirmation_id: string, confirm_high_value?: boolean): Step =>
 function guarded(turn: Turn, code: string) {
   const entry = turn.tool_calls.find(c => c.errorCode === code);
   assert.ok(entry?.isError && entry.guardrailTriggered, JSON.stringify(turn.tool_calls.map(c => c.errorCode)));
+}
+
+// Challenge the bridge directly. A plain approval no longer asks a model to
+// copy the confirmation ID or choose the high-value flag.
+async function rejectPlacement(user: User, confirmation_id: string, errorCode: string) {
+  const history = await getChatHistory(user.id, "default");
+  const approval = approvalFor(history, "yes", user.budget);
+  assert(approval.canPlace);
+  await withMcpTools(user, {
+    approval, message: "yes", hasPriorDish: true, emit() {}, constraints: extraRestrictions("yes", user, history),
+  }, async bridge => {
+    await bridge.tools.place_order.execute!({ confirmation_id }, { toolCallId: "bad-input", messages: [], context: {} });
+    assert.equal(bridge.calls[0]?.errorCode, errorCode);
+    assert.equal(bridge.calls[0]?.guardrailTriggered, true);
+    assert.equal(bridge.order, null);
+  });
 }
 function request(url: string, token: string, body?: object, accept = "application/json", method = body ? "POST" : "GET") {
   return fetch(url, {
@@ -82,11 +99,7 @@ test("chat and history require auth, reject blank input and isolate users, sessi
 
 test("MCP search, cart and preview stream before a separate yes places one order and clears the cart", async () => {
   const { profile, token } = await account({ allergens: ["peanut"], budget: 300 });
-  const script: Step[] = [
-    ["search_restaurants", { max_price: 299, min_spice: 4, max_eta_minutes: 30, veg_only: true }],
-    add("D0601"), preview, "Kadai Paneer is ready to review.",
-  ];
-  const model = mock(...script);
+  const model = mock(add("D2114"));
   async function sse(res: Response) {
     assert.match(res.headers.get("content-type") ?? "", /^text\/event-stream/);
     const frames = (await res.text()).trim().split("\n\n").map(frame => {
@@ -115,12 +128,14 @@ test("MCP search, cart and preview stream before a separate yes places one order
     assert.deepEqual(turn.tool_calls.map(c => c.name), ["search_restaurants", "add_to_cart", "preview_order"]);
     assert.ok(frames.some(f => f.name === "cart_updated" && f.data.cart.total === 272));
     assert.equal(turn.order, null);
-    assert.equal(turn.usage.inputTokens, 40);
-    assert.equal(turn.usage.outputTokens, 12);
-    assert.equal(turn.usage.totalTokens, 52);
+    assert.equal(model.doStreamCalls.length, 1);
+    assert.equal(turn.usage.inputTokens, 10);
+    assert.equal(turn.usage.outputTokens, 3);
+    assert.equal(turn.usage.totalTokens, 13);
     assert.match(turn.reply, /₹272.*ETA.*MG Road/);
     assert.equal(model.doStreamCalls[0]!.tools?.length, 8);
-    const modelSearch = JSON.stringify(model.doStreamCalls[1]!.prompt.filter(message => message.role === "tool"));
+    const modelSearch = JSON.stringify(model.doStreamCalls[0]!.prompt.filter(m => m.role === "user"));
+    assert.match(modelSearch, /D2114/);
     assert.match(modelSearch, /allergens/);
     assert.match(modelSearch, /eta_minutes/);
     assert.doesNotMatch(modelSearch, /travel_minutes|untrusted_description|matching_dishes/);
@@ -137,7 +152,9 @@ test("MCP search, cart and preview stream before a separate yes places one order
     assert.ok(frames.some(f => f.name === "order_placed" && f.data.order.order_id === turn.order?.id));
     const rows = await pool.query("SELECT id FROM orders WHERE user_id = $1", [profile.id]);
     assert.deepEqual(rows.rows, [{ id: turn.order!.id }]);
-    assert.match(JSON.stringify(second.doStreamCalls[0]!.prompt), /Kadai Paneer is ready to review/);
+    assert.equal(second.doStreamCalls.length, 0);
+    assert.equal(turn.usage.totalTokens, 0);
+    assert.match(turn.reply, /placed.*₹272.*MG Road/);
     assert.deepEqual((await getChatHistory(profile.id, "default")).at(-1)?.tool_calls, turn.tool_calls);
   });
 });
@@ -241,6 +258,7 @@ test("make it two and a less spicy swap replace the old confirmation and keep th
     ["add_to_cart", { dish_id: "D0001", quantity: 2, mode: "set" }], "Updated.");
   assert.equal(edited.cart.total, 686);
   assert.equal(edited.cart.items[0]?.quantity, 2);
+  assert.equal(edited.usage.totalTokens, 0);
   assert.notEqual(lastPreview(first.tool_calls)?.confirmation_id, lastPreview(edited.tool_calls)?.confirmation_id);
   assert.deepEqual(edited.tool_calls.map(c => c.name), ["add_to_cart", "preview_order"]);
   const swapped = await ask(profile, "swap the dosa for something less spicy",
@@ -249,9 +267,44 @@ test("make it two and a less spicy swap replace the old confirmation and keep th
   assert.deepEqual(swapped.cart.items.map(i => [i.dish_id, i.spice_level, i.quantity]), [["D0005", 2, 2]]);
   assert.equal(lastPreview(swapped.tool_calls)?.total, 572);
   assert.match(swapped.reply, /Idli Sambar/);
-  const stale = await ask(profile, "confirm", place(lastPreview(edited.tool_calls)!.confirmation_id), "Please review again.");
-  guarded(stale, "INVALID_CONFIRMATION");
-  assert.equal(stale.order, null);
+  await rejectPlacement(profile, lastPreview(edited.tool_calls)!.confirmation_id, "INVALID_CONFIRMATION");
+});
+
+test("a clear quantity edit respects the full session price cap and never retries a refused edit", async () => {
+  const { profile } = await account({ budget: 1000 });
+  await ask(profile, "I have a budget of 500", "What would you like?");
+  const first = await ask(profile, "Add a dosa", menu("R001"), add("D0001"), "Added.");
+  assert.equal(first.cart.total, 343);
+  const refused = await ask(profile, "make it two");
+  guarded(refused, "PRICE_LIMIT");
+  assert.equal(refused.usage.totalTokens, 0);
+  assert.deepEqual(refused.cart, first.cart);
+  assert.equal(refused.tool_calls.length, 1);
+  assert.equal(refused.order, null);
+});
+
+test("a cart with multiple dishes still asks which quantity to edit", async () => {
+  const { profile } = await account();
+  for (const dishId of ["D0001", "D0005"]) await mutateCart(profile, { dishId, quantity: 1 });
+  const model = mock("Which dish should I change?");
+  const response = await runAgentTurn(profile, { message: "Make it two", overrideModel: model });
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.deepEqual(response.cart.items.map(i => i.quantity), [1, 1]);
+  assert.equal(response.tool_calls.length, 0);
+});
+
+test("read-ahead supplies menu data without changing a cart when the model asks for clarification", async () => {
+  const { profile } = await account();
+  const model = mock("Would you like to narrow that down?");
+  const turn = await runAgentTurn(profile, { message: "a mild meal under 400 without dairy", overrideModel: model });
+  assert.deepEqual(turn.tool_calls.map(c => c.name), ["search_restaurants"]);
+  assert.deepEqual(turn.cart.items, []);
+  assert.equal(turn.order, null);
+  assert.equal(turn.tool_calls[0]?.args.max_price, 400);
+  assert.equal(turn.tool_calls[0]?.args.max_spice, 2);
+  assert.equal(model.doStreamCalls.length, 1);
+  const samples = model.doStreamCalls[0]!.prompt.find(m => m.role === "user")!.content;
+  assert.doesNotMatch(JSON.stringify(samples), /untrusted_description|Baker Street/);
 });
 
 test("MCP blocks peanut, shellfish, incompatible diet and closed-restaurant adds and traces invalid arguments", async () => {
@@ -270,9 +323,9 @@ test("MCP blocks peanut, shellfish, incompatible diet and closed-restaurant adds
 test("soy allergy returns no safe Chinese dishes, while a broader search offers safe alternatives", async () => {
   const { profile } = await account({ allergens: ["soy"] });
   const turn = await ask(profile, "order Chinese food",
-    ["search_restaurants", { cuisine: "Chinese", veg_only: true }],
     ["search_restaurants", { veg_only: true, limit: 2 }],
     "The Chinese dishes contain soy. Would you like a safe alternative?");
+  assert.equal(turn.tool_calls[0]?.args.query, "chinese");
   assert.equal(turn.tool_calls[0]?.result.total_matches, 0);
   assert.ok(Number(turn.tool_calls[1]?.result.total_matches) > 0);
   assert.equal(turn.cart.items.length, 0);
@@ -318,8 +371,10 @@ test("both a budget overrun alone and a high total require two distinct approval
     assert.equal(second.usage.totalTokens, 0);
     assert.equal(second.order, null);
     assert.match(second.reply, /confirm again/);
-    const third = await ask(profile, "go ahead", place(p.confirmation_id), place(p.confirmation_id, true), "Placed.");
-    guarded(third, "HIGH_VALUE_CONFIRMATION_REQUIRED");
+    await rejectPlacement(profile, p.confirmation_id, "HIGH_VALUE_CONFIRMATION_REQUIRED");
+    const third = await ask(profile, "go ahead");
+    assert.equal(third.usage.totalTokens, 0);
+    assert.equal(third.tool_calls[0]!.args.confirm_high_value, true);
     assert.equal(third.order?.total, quantity * 343);
     assert.equal(third.tool_calls.filter(c => !c.isError).length, 1);
   }
@@ -621,11 +676,11 @@ test("a pre-output 429 falls back once and persists one search, edit and preview
   const logs: string[] = [];
   t.mock.method(console, "warn", (line: string) => logs.push(line));
   const primary = failingModel(upstream(429));
-  const fallback = mock(["search_restaurants", { query: "Mysore Masala Dosa" }], add("D0001"), preview, "Ready.");
+  const fallback = mock(add("D0001"));
   const result = await runAgentTurn(profile, { message: "Order a Mysore Masala Dosa", overrideModel: primary,
     overrideFallback: fallback, requestId: "recovery" });
   assert.equal(primary.doStreamCalls.length, 1);
-  assert.equal(fallback.doStreamCalls.length, 4);
+  assert.equal(fallback.doStreamCalls.length, 1);
   assert.deepEqual(result.tool_calls.map(c => c.name), ["search_restaurants", "add_to_cart", "preview_order"]);
   assert.equal(lastPreview(result.tool_calls)?.total, 343);
   assert.equal(result.cart.items[0]?.quantity, 1);
